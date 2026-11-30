@@ -68,12 +68,18 @@ def evaluate_vector_1_gateway(repo_dir: str, finding: Dict[str, Any]) -> Falsifi
         res.details = "No centralized API Gateway or Ingress configuration detected in repository."
         return res
 
-    # 2. Extract route path from finding or handler
+    # 2. Extract route path and service from finding or handler
     target_path = ""
-    # Try finding in trace
+    target_service = ""
     for step in finding.get("trace", []):
         if step.get("kind") == "entrypoint" and "scope" in step:
             target_path = step.get("scope", "")
+
+    parts = file_rel.split("/")
+    if "services" in parts:
+        s_idx = parts.index("services")
+        if s_idx + 1 < len(parts):
+            target_service = parts[s_idx + 1]
 
     # Check if gateway files map this route with an explicit auth guard
     for gw_path in gateway_files:
@@ -83,13 +89,26 @@ def evaluate_vector_1_gateway(repo_dir: str, finding: Dict[str, Any]) -> Falsifi
                 content = f.read()
                 lines = content.splitlines()
 
-            # Check if gateway route mapping applies global or path-specific auth middleware
+            # Check if gateway route mapping specifically covers this service/path with an auth guard
             if "RouteMapping(" in content:
                 for idx, line in enumerate(lines, 1):
                     if "RouteMapping(" in line:
-                        # Check if route mapping has an auth guard or auth dependency
                         surrounding = "\n".join(lines[max(0, idx - 1):min(len(lines), idx + 8)])
-                        if any(auth_tok in surrounding.lower() for auth_tok in ["auth=", "guard=", "require_auth", "dependencies=[depends"]):
+                        
+                        service_match = bool(target_service and (target_service.lower() in surrounding.lower()))
+                        path_match = False
+                        if target_path:
+                            path_segments = [p for p in target_path.split("/") if p]
+                            prefixes_to_check = []
+                            curr = ""
+                            for seg in path_segments:
+                                curr += "/" + seg
+                                if len(curr) >= 4:
+                                    prefixes_to_check.append(curr)
+                            path_match = any(p in surrounding for p in prefixes_to_check)
+                        
+                        matches_target = service_match or path_match
+                        if matches_target and any(auth_tok in surrounding.lower() for auth_tok in ["auth=", "guard=", "require_auth", "dependencies=[depends"]):
                             res.mitigating_control_found = True
                             res.evidence_file = rel_gw
                             res.evidence_line = idx
@@ -115,6 +134,16 @@ def evaluate_vector_2_middlewares(repo_dir: str, finding: Dict[str, Any]) -> Fal
 
     target_app_dirs = [os.path.join(repo_dir, service_dir)] if service_dir else [repo_dir]
 
+    # Check if target file itself has an @Public() opt-out (e.g. NestJS)
+    target_file_full = os.path.join(repo_dir, file_rel)
+    has_public_override = False
+    if os.path.exists(target_file_full):
+        try:
+            with open(target_file_full, "r", encoding="utf-8", errors="ignore") as tf:
+                has_public_override = "@Public()" in tf.read()
+        except Exception:
+            pass
+
     for search_dir in target_app_dirs:
         for root, _, files in os.walk(search_dir):
             if any(skip in root for skip in [".git", "node_modules", ".venv", "venv", ".agents", ".wstg-audit"]):
@@ -125,14 +154,32 @@ def evaluate_vector_2_middlewares(repo_dir: str, finding: Dict[str, Any]) -> Fal
                     rel_p = os.path.relpath(full_p, repo_dir).replace("\\", "/")
                     try:
                         with open(full_p, "r", encoding="utf-8", errors="ignore") as pf:
-                            lines = pf.readlines()
+                            content = pf.read()
+                            lines = content.splitlines()
                         for idx, line in enumerate(lines, 1):
-                            # Global JWT / Auth guard
-                            if any(g in line for g in ["add_middleware(AuthenticationMiddleware", "APP_GUARD", "UseGuards(JwtAuthGuard", "SecurityFilterChain"]):
+                            # In NestJS: APP_GUARD enforces global auth UNLESS @Public() is used
+                            if "APP_GUARD" in line or "UseGuards(JwtAuthGuard" in line:
+                                if not has_public_override:
+                                    res.mitigating_control_found = True
+                                    res.evidence_file = rel_p
+                                    res.evidence_line = idx
+                                    res.details = f"Global security guard '{line.strip()}' registered in '{rel_p}' (no @Public() override found)."
+                                    return res
+                                else:
+                                    res.details = f"Global guard in '{rel_p}' is explicitly bypassed by '@Public()' decorator on target controller."
+                            # In Spring: SecurityFilterChain requiring authenticated()
+                            elif "SecurityFilterChain" in line and any(a in content for a in [".authenticated()", "anyRequest().authenticated()"]):
                                 res.mitigating_control_found = True
                                 res.evidence_file = rel_p
                                 res.evidence_line = idx
-                                res.details = f"Global security middleware or interceptor registered in '{rel_p}' at line {idx}."
+                                res.details = f"Spring SecurityFilterChain enforces global authentication in '{rel_p}'."
+                                return res
+                            # Global security middleware in Python/Node/Go
+                            elif any(g in line for g in ["add_middleware(AuthenticationMiddleware", "add_middleware(SessionMiddleware", "app.use(auth", "app.use(jwt", "r.Use(AuthMiddleware"]):
+                                res.mitigating_control_found = True
+                                res.evidence_file = rel_p
+                                res.evidence_line = idx
+                                res.details = f"Global security middleware registered in '{rel_p}' at line {idx}."
                                 return res
                     except Exception:
                         continue
@@ -422,6 +469,15 @@ def run_critic_pipeline(
             "title": title,
             "evaluation": evaluation
         })
+
+        if apply_verdicts:
+            if verdict == "REFUTED":
+                finding["status"] = "suppressed"
+                finding["suppression_reason"] = evaluation["falsification_summary"]
+            elif verdict == "CONFIRMED":
+                finding["status"] = "confirmed"
+            elif verdict == "NEEDS_FACTS":
+                finding["status"] = "needs-validation"
 
     print("-----------------------------------------------------------------")
     print(f"Critic Verdicts Rendered: {confirmed_count} Confirmed | {refuted_count} Refuted | {needs_facts_count} Needs Facts")

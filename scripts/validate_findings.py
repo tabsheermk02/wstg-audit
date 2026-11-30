@@ -117,8 +117,11 @@ def validate_finding_record(
         warnings.append(f"{prefix}: No explicit preconditions recorded in 'conditions' list")
 
     reg_test = finding.get("regression_test", "")
-    if not reg_test or not isinstance(reg_test, str):
-        warnings.append(f"{prefix}: Missing 'regression_test' specification. Recommended to specify automated test assertion.")
+    if not reg_test or not isinstance(reg_test, str) or not reg_test.strip():
+        if status == "confirmed":
+            errors.append(f"{prefix}: Missing mandatory 'regression_test' specification. Every confirmed finding must specify an automated test assertion.")
+        else:
+            warnings.append(f"{prefix}: Missing 'regression_test' specification. Recommended to specify automated test assertion.")
 
     # 6. Critic Falsification Metadata (Validated if present)
     critic = finding.get("critic_falsification")

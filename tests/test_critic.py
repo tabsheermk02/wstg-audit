@@ -252,6 +252,52 @@ async def purge_data(target_id: str):
         self.assertTrue(os.path.exists(ledger_out))
         self.assertEqual(ledger["carried_forward_count"], 2)
 
+    def test_critic_pipeline_apply_verdicts_sync(self):
+        # Create a router file with an auth guard
+        router_file = os.path.join(self.test_dir, "guarded_test.py")
+        with open(router_file, "w") as f:
+            f.write("""
+@router.post("/items")
+async def create_item(current_user=Depends(get_current_user)):
+    return {"status": "ok"}
+""")
+        # Create findings file with a candidate finding
+        findings_path = os.path.join(self.test_dir, "test_findings.json")
+        findings_data = {
+            "findings": [
+                {
+                    "wstg_code": "WSTG-ATHN-04",
+                    "title": "Bypass on Items Endpoint",
+                    "file": "guarded_test.py",
+                    "line": 3,
+                    "status": "confirmed",
+                    "trace": [
+                        {"kind": "entrypoint", "file": "guarded_test.py", "line": 3},
+                        {"kind": "sink", "file": "guarded_test.py", "line": 4}
+                    ]
+                }
+            ]
+        }
+        with open(findings_path, "w") as f:
+            json.dump(findings_data, f)
+
+        # Run pipeline with apply_verdicts=True
+        run_critic_pipeline(
+            repo_dir=self.test_dir,
+            findings_file=findings_path,
+            apply_verdicts=True
+        )
+
+        # Verify that finding status on disk was synchronized to "suppressed"
+        with open(findings_path, "r") as f:
+            updated = json.load(f)
+
+        f_updated = updated["findings"][0]
+        self.assertEqual(f_updated["status"], "suppressed")
+        self.assertIn("suppression_reason", f_updated)
+        self.assertIn("critic_falsification", f_updated)
+        self.assertEqual(f_updated["critic_falsification"]["verdict"], "REFUTED")
+
 
 if __name__ == "__main__":
     unittest.main()

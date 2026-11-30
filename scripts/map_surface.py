@@ -750,10 +750,26 @@ def analyze_python_file(file_path: str, gateway_routes: Optional[Dict[str, List[
                                         if dname and is_auth_dependency(dname):
                                             auth_guards.append(dname)
 
+                route_params = [arg.arg for arg in node.args.args + node.args.kwonlyargs]
                 func_src = ast.get_source_segment(content, node) or ""
                 has_user_check = len(auth_guards) > 0 or any(k in func_src for k in ["current_user", "user_id", "authenticated_user"])
-                has_tenant_check = any(k in func_src for k in ["tenant_id", "organization_id", "org_id", "tenant_context"])
+                has_tenant_check = any(k in func_src for k in ["tenant_id", "school_id", "organization_id", "org_id", "tenant_context", "get_tenant_db"])
                 trusts_raw_headers = ("x-bantrly" in func_src.lower()) and not has_user_check
+
+                # Check for explicit caller-to-resource ownership checks
+                ownership_tokens = [
+                    "require_self_user_scope", "require_user_profile_scope", "require_ownership",
+                    "check_ownership", "owner_id ==", "user_id ==", "target_user_id ==",
+                    "actor_user_id ==", ".user_id == current_user", "current_user.get('user_id') =="
+                ]
+                has_ownership_check = any(tok in func_src for tok in ownership_tokens)
+
+                # Coarse scoping: checking school_id or tenant_id without individual user ownership
+                has_coarse_scoping_only = (
+                    ("school_id" in func_src or "tenant_id" in func_src)
+                    and not has_ownership_check
+                    and any(p in route_params or p in full_path.lower() for p in ["user_id", "student_id", "target_user_id", "account_id", "profile"])
+                )
 
                 is_gateway_exposed = True
                 if gateway_routes and service_name:
@@ -776,7 +792,10 @@ def analyze_python_file(file_path: str, gateway_routes: Optional[Dict[str, List[
                     trusts_raw_headers=trusts_raw_headers,
                     is_gateway_exposed=is_gateway_exposed,
                     stack="python-fastapi",
-                    taint_traces=taint_traces
+                    taint_traces=taint_traces,
+                    has_ownership_check=has_ownership_check,
+                    has_coarse_scoping_only=has_coarse_scoping_only,
+                    route_params=route_params
                 )
                 routes.append(route_item)
 
@@ -1044,18 +1063,40 @@ def scan_file_for_non_rest_entrypoints(file_path: str, content: str, ext: str) -
             if "@router.websocket(" in line or "@app.websocket(" in line:
                 m = re.search(r"""websocket\(\s*["']([^"']+)["']""", line)
                 path = m.group(1) if m else "/ws"
-                # Check surrounding function for auth check
                 surrounding = "\n".join(lines[line_no:min(len(lines), line_no + 20)])
-                has_token_check = any(t in surrounding.lower() for t in ["token", "auth", "query_params", "headers", "verify"])
+                has_query_token = any(q in surrounding.lower() for q in [
+                    "query_params.get('token'", 'query_params.get("token"',
+                    'query_params["token"]', "query(..., alias='token'",
+                    "token: str = query(", "token=query("
+                ]) or ("query_params" in surrounding.lower() and "token" in surrounding.lower())
+                has_header_auth = any(h in surrounding.lower() for h in [
+                    "headers.get('authorization'", 'headers.get("authorization"',
+                    'headers["authorization"]', "cookie", "authenticate_websocket"
+                ])
+                has_any_auth = has_query_token or has_header_auth or any(t in surrounding.lower() for t in ["auth", "token", "verify"])
+
+                if has_query_token:
+                    is_unauth = False
+                    threat = "MEDIUM: Sensitive Token Transported via WebSocket URL Query Parameter (WSTG-ATHN-01 / CWE-598)"
+                    desc = f"WebSocket route '{path}' extracts bearer token from URL query string ('?token=...'), exposing credentials in proxy logs and browser history."
+                elif not has_any_auth:
+                    is_unauth = True
+                    threat = "HIGH: Unauthenticated WebSocket Connection"
+                    desc = f"WebSocket route '{path}' lacks parameter or handshake authentication."
+                else:
+                    is_unauth = False
+                    threat = "SECURE: WebSocket Auth Guarded via Handshake Header"
+                    desc = "Authenticated WebSocket using handshake verification."
+
                 entrypoints.append({
                     "file": file_path.replace("\\", "/"),
                     "line": line_no,
                     "kind": "WebSocket",
                     "protocol": "ws",
                     "path": path,
-                    "is_unauthenticated": not has_token_check,
-                    "threat": "HIGH: Unauthenticated WebSocket Connection" if not has_token_check else "SECURE: WebSocket Auth Guarded",
-                    "description": f"WebSocket route '{path}' lacks parameter or handshake authentication." if not has_token_check else "Authenticated WebSocket."
+                    "is_unauthenticated": is_unauth,
+                    "threat": threat,
+                    "description": desc
                 })
 
     # Node / TypeScript WebSockets: io.on('connection') or ws.on('connection')
@@ -1063,16 +1104,32 @@ def scan_file_for_non_rest_entrypoints(file_path: str, content: str, ext: str) -
         for line_no, line in enumerate(lines, 1):
             if ".on('connection'" in line or '.on("connection"' in line:
                 surrounding = "\n".join(lines[line_no:min(len(lines), line_no + 15)])
-                has_auth = any(t in surrounding.lower() for t in ["auth", "token", "handshake", "verify"])
+                has_query_token = "handshake.query.token" in surrounding or "query.token" in surrounding
+                has_header_auth = "handshake.auth.token" in surrounding or "handshake.headers" in surrounding or "verify" in surrounding
+                has_auth = has_query_token or has_header_auth or any(t in surrounding.lower() for t in ["auth", "token", "handshake", "verify"])
+
+                if has_query_token:
+                    threat = "MEDIUM: Sensitive Token Transported via WebSocket URL Query Parameter (WSTG-ATHN-01 / CWE-598)"
+                    desc = "WebSocket extracts token from socket.handshake.query, exposing token in query URLs."
+                    is_unauth = False
+                elif not has_auth:
+                    threat = "HIGH: Unauthenticated WebSocket Connection"
+                    desc = "WebSocket connection handler without handshake token verification."
+                    is_unauth = True
+                else:
+                    threat = "SECURE: WebSocket Auth Guarded"
+                    desc = "Authenticated WebSocket handler."
+                    is_unauth = False
+
                 entrypoints.append({
                     "file": file_path.replace("\\", "/"),
                     "line": line_no,
                     "kind": "WebSocket",
                     "protocol": "ws",
                     "path": "socket.io / ws connection",
-                    "is_unauthenticated": not has_auth,
-                    "threat": "HIGH: Unauthenticated WebSocket Connection" if not has_auth else "SECURE: WebSocket Auth Guarded",
-                    "description": "WebSocket connection handler without handshake token verification." if not has_auth else "Authenticated WebSocket handler."
+                    "is_unauthenticated": is_unauth,
+                    "threat": threat,
+                    "description": desc
                 })
 
     # B. Pub/Sub & Message Queue Consumers
@@ -1124,11 +1181,17 @@ def classify_route(
     trusts_raw_headers: bool,
     is_gateway_exposed: bool,
     stack: str,
-    taint_traces: Optional[List[Dict[str, Any]]] = None
+    taint_traces: Optional[List[Dict[str, Any]]] = None,
+    has_ownership_check: bool = False,
+    has_coarse_scoping_only: bool = False,
+    route_params: Optional[List[str]] = None
 ) -> Dict[str, Any]:
     is_unauthenticated = len(auth_guards) == 0
     is_dangerous_verb = method in ("DELETE", "PUT", "PATCH", "POST")
-    has_path_id = ("{" in path or ":" in path) and any(k in path.lower() for k in ["id", "key", "uuid", "email", "user"])
+    is_read_verb = method in ("GET", "HEAD")
+    has_path_id = ("{" in path or ":" in path) and any(k in path.lower() for k in ["id", "key", "uuid", "email", "user", "student", "account", "profile"])
+    has_param_id = any(p in (route_params or []) for p in ["user_id", "student_id", "target_user_id", "account_id", "profile_id"])
+    has_target_id = has_path_id or has_param_id
 
     threat_flags = []
 
@@ -1145,15 +1208,23 @@ def classify_route(
             threat_flags.append("LOW: Internal-Only Unauthenticated Mutating Route (Unexposed via Gateway)")
 
     # 3. Public parameter lookup without authentication
-    elif is_unauthenticated and has_path_id:
+    elif is_unauthenticated and has_target_id:
         if is_gateway_exposed:
             threat_flags.append("HIGH: Public Parameter Lookup without Auth (F02 Redis/Secret archetype)")
         else:
             threat_flags.append("LOW: Internal Parameter Lookup (Unexposed via Gateway)")
 
-    # 4. BOLA / Missing Ownership Verification
-    elif is_dangerous_verb and has_path_id and not has_tenant_check and not has_user_check:
-        threat_flags.append("HIGH: Potential BOLA / Missing Ownership Verification (F04 archetype)")
+    # 4. BOLA / IDOR Verification (Mutating and Read Routes!)
+    elif has_target_id:
+        if has_coarse_scoping_only:
+            threat_flags.append("HIGH: Potential BOLA via Coarse Scoping (Checks shared school/tenant ID without caller-to-student roster mapping - WSTG-ATHZ-02)")
+        elif not has_ownership_check and not has_tenant_check and not has_user_check:
+            if is_dangerous_verb:
+                threat_flags.append("HIGH: Potential BOLA / Missing Ownership Verification on Mutating Route (WSTG-ATHZ-02)")
+            elif is_read_verb:
+                threat_flags.append("HIGH: Potential BOLA / Insecure Direct Object Reference on Read Route (WSTG-ATHZ-02)")
+        elif is_read_verb and not has_ownership_check and has_path_id:
+            threat_flags.append("MEDIUM: Sensitive Read Route with Target ID Lacking Caller Ownership Check (BOLA Candidate - WSTG-ATHZ-02)")
 
     # 5. Raw Header Reliance
     if trusts_raw_headers:
@@ -1272,8 +1343,15 @@ def scan_codebase(root_dir: str = ".") -> Dict[str, Any]:
     }
 
 if __name__ == "__main__":
-    target = sys.argv[1] if len(sys.argv) > 1 else "."
-    out = sys.argv[2] if len(sys.argv) > 2 else os.path.join(".wstg-audit", "surface_map.json")
+    import argparse
+    parser = argparse.ArgumentParser(description="Map Attack Surface (Polyglot + Gateway-Aware)")
+    parser.add_argument("target", nargs="?", default=".", help="Root of codebase to scan")
+    parser.add_argument("out_pos", nargs="?", default=None, help="Output JSON path (positional)")
+    parser.add_argument("--out", default=None, help="Output JSON path (flag)")
+    args = parser.parse_args()
+
+    target = args.target
+    out = args.out or args.out_pos or os.path.join(".wstg-audit", "surface_map.json")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     result = scan_codebase(target)
     with open(out, "w", encoding="utf-8") as f:

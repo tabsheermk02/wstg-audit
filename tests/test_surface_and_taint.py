@@ -362,5 +362,85 @@ class OrderSubscriber(GcpPubSubEventSubscriber):
         self.assertFalse(is_valid)
         self.assertTrue(any("missing a 'sink' step" in e for e in errors))
 
+    # ------------------------------------------------------------------
+    # 6. Read-Verb BOLA, Scoping & WebSocket Token Security Tests
+    # ------------------------------------------------------------------
+    def test_get_read_verb_bola_flagged(self):
+        content = """
+@router.get("/profile/{user_id}")
+async def get_profile(user_id: str, current_user=Depends(get_current_user)):
+    return db.query(Profile).filter_by(id=user_id).first()
+"""
+        fpath = os.path.join(self.test_dir, "profile.py")
+        with open(fpath, "w", encoding="utf-8") as f:
+            f.write(content)
+        routes, _ = analyze_python_file(fpath)
+        self.assertEqual(len(routes), 1)
+        flags = routes[0]["threat_flags"]
+        self.assertTrue(any("BOLA" in f or "WSTG-ATHZ-02" in f for f in flags))
+
+    def test_coarse_scoping_bola_flagged(self):
+        content = """
+@router.get("/performance")
+async def get_performance(student_id: str, current_user=Depends(get_current_user)):
+    # Flawed: checks school_id but never validates teacher-student classroom roster
+    if current_user.school_id == school_id:
+        return load_metrics(student_id)
+"""
+        fpath = os.path.join(self.test_dir, "performance.py")
+        with open(fpath, "w", encoding="utf-8") as f:
+            f.write(content)
+        routes, _ = analyze_python_file(fpath)
+        self.assertEqual(len(routes), 1)
+        flags = routes[0]["threat_flags"]
+        self.assertTrue(any("Coarse Scoping" in f for f in flags))
+
+    def test_websocket_token_in_query_param_flagged(self):
+        content = """
+@router.websocket("/ws/notifications")
+async def ws_notifications(websocket: WebSocket):
+    token = websocket.query_params.get("token")
+    await websocket.accept()
+"""
+        entries = scan_file_for_non_rest_entrypoints("notifications.py", content, ".py")
+        self.assertEqual(len(entries), 1)
+        self.assertIn("CWE-598", entries[0]["threat"])
+        self.assertIn("URL Query Parameter", entries[0]["threat"])
+
+    def test_validate_findings_catches_missing_regression_test_for_confirmed(self):
+        target_file = os.path.join(self.test_dir, "auth_routes.py")
+        with open(target_file, "w", encoding="utf-8") as f:
+            f.write("@router.post('/delete/{email}')\ndef delete_user(email: str):\n    pass\n")
+
+        finding_no_reg = {
+            "findings": [
+                {
+                    "wstg_code": "WSTG-ATHN-04",
+                    "severity": "CRITICAL",
+                    "status": "confirmed",
+                    "title": "Unauthenticated user deletion",
+                    "description": "Endpoint lacks authentication.",
+                    "root_cause": "Missing dependency guard on delete route.",
+                    "intended_behavior": "Only authenticated admins can invoke deletion.",
+                    "file": "auth_routes.py",
+                    "line": 1,
+                    "conditions": ["Route exposed via gateway"],
+                    "trace": [
+                        {"kind": "entrypoint", "file": "auth_routes.py", "line": 1, "scope": "delete_user", "description": "Entrypoint"},
+                        {"kind": "sink", "file": "auth_routes.py", "line": 2, "scope": "delete_user", "description": "Deletion sink"}
+                    ],
+                    "remediation": "Add Depends(get_current_admin)."
+                }
+            ]
+        }
+        findings_json = os.path.join(self.test_dir, "missing_reg_test.json")
+        with open(findings_json, "w", encoding="utf-8") as f:
+            json.dump(finding_no_reg, f)
+
+        is_valid, errors, warnings = validate_findings_file(findings_json, repo_dir=self.test_dir)
+        self.assertFalse(is_valid)
+        self.assertTrue(any("Missing mandatory 'regression_test'" in e for e in errors))
+
+
 if __name__ == "__main__":
     unittest.main()

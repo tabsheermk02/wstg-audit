@@ -79,8 +79,11 @@ def generate_report(
         parts = code.split("-")
         return f"{parts[0]}-{parts[1]}" if len(parts) >= 2 else "UNCLASSIFIED"
 
+    confirmed_findings = [f for f in findings if f.get("status", "confirmed").lower() in ("confirmed", "open")]
+    suppressed_findings = [f for f in findings if f.get("status", "").lower() in ("suppressed", "refuted")]
+
     # Track all domains present in findings and leads
-    for item in findings + needs_validation:
+    for item in confirmed_findings + needs_validation:
         code = item.get("wstg_code", "")
         audited_domains.add(extract_domain_key(code))
 
@@ -99,7 +102,7 @@ def generate_report(
             "findings": []
         }
 
-    for f in findings:
+    for f in confirmed_findings:
         code = f.get("wstg_code", "UNCLASSIFIED")
         domain_key = extract_domain_key(code)
         sev = f.get("severity", "MEDIUM").upper()
@@ -189,19 +192,19 @@ def generate_report(
         ""
     ])
 
-    if not findings:
+    if not confirmed_findings:
         lines.append("*No confirmed vulnerabilities were validated in the reviewed scope.*")
     else:
         lines.extend([
             "| # | Severity | WSTG Code | Title | Target File & Line |",
             "|---|---|---|---|---|"
         ])
-        for i, f in enumerate(findings, 1):
+        for i, f in enumerate(confirmed_findings, 1):
             lines.append(f"| {i} | **{f.get('severity', 'MEDIUM').upper()}** | `{f.get('wstg_code', 'N/A')}` | {f.get('title', 'Finding')} | `{f.get('file', 'N/A')}:{f.get('line', 'N/A')}` |")
 
         lines.extend(["", "### Detailed Finding Traces & Remediation", ""])
 
-        for i, f in enumerate(findings, 1):
+        for i, f in enumerate(confirmed_findings, 1):
             lang = f.get("poc_language", "http")
             lines.extend([
                 f"#### Finding {i}: [{f.get('wstg_code', 'N/A')}] {f.get('title', 'Finding')}",
@@ -291,7 +294,7 @@ def generate_report(
         try:
             sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
             from chain_exploits import evaluate_exploit_chains
-            exploit_chains = evaluate_exploit_chains(findings, needs_validation)
+            exploit_chains = evaluate_exploit_chains(confirmed_findings, needs_validation)
         except Exception:
             exploit_chains = []
 
@@ -325,6 +328,24 @@ def generate_report(
                 "---",
                 ""
             ])
+
+    # ------------------------------------------------------------------
+    # Section 3.6: Refuted & Suppressed Candidate Findings (CRITIC_MODE)
+    # ------------------------------------------------------------------
+    if suppressed_findings:
+        lines.extend([
+            "## 3.6. Refuted & Suppressed Candidate Findings (`CRITIC_MODE`)",
+            "",
+            "These candidate findings were falsified and refuted by the Adversarial Invariant Critic because mitigating architectural controls (e.g. gateway perimeter auth, framework guards, type constraints, or parameterized sinks) were located in the target source:",
+            "",
+            "| # | WSTG Code | Candidate Title | Location | Refutation Summary / Mitigating Control |",
+            "|---|---|---|---|---|"
+        ])
+        for s_idx, sf in enumerate(suppressed_findings, 1):
+            s_crit = sf.get("critic_falsification", {})
+            s_reason = sf.get("suppression_reason") or s_crit.get("falsification_summary", "Refuted by mitigating source control")
+            lines.append(f"| {s_idx} | `{sf.get('wstg_code', 'N/A')}` | {sf.get('title', 'Candidate')} | `{sf.get('file', 'N/A')}:{sf.get('line', 'N/A')}` | {s_reason} |")
+        lines.extend(["", "---", ""])
 
     lines.extend([
         "## 4. Needs Validation: Source-Verified Leads with Deployment Unknowns",
@@ -427,7 +448,7 @@ def generate_report(
         if stat["findings_count"] > 0:
             status = f"🔴 VULNERABLE ({stat['findings_count']})"
         elif stat["audited"]:
-            status = "🟢 SECURE"
+            status = "🟢 NO FINDINGS IN TESTED SCOPE (0 DEFECTS)"
         else:
             status = "⚪ UNTESTED"
 
