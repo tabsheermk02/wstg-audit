@@ -64,6 +64,11 @@ The skill supports three operational profiles and Git diff-aware incremental aud
 
 ---
 
+## Operating Modes
+
+- **Guidance Mode (Default for Q&A / Single-File Reviews):** If the user asks a security question, a focused PR check, or how to fix a specific endpoint, answer directly in read-only mode without creating `.wstg-audit/` directories or running the full 5-phase pipeline.
+- **Full Audit Mode:** Use the complete 5-phase workflow below when the user explicitly requests a codebase security audit, pen-test prep, or compliance report.
+
 ## Safety & Execution Boundaries (Mandatory)
 
 1. **Read-Only Default:** Repository auditing defaults to static source and configuration inspection. Never execute untrusted target code or modify target source files without explicit user approval.
@@ -101,6 +106,8 @@ Run the zero-dependency fingerprinting engine first:
 python .agents/skills/wstg-audit/scripts/discover.py . --out .wstg-audit/repo_profile.json
 ```
 Read `.wstg-audit/repo_profile.json` and **only load the `recommended_modules`** (e.g., `modules/frontend/SKILL.md`, `modules/infrastructure/SKILL.md`, `modules/web-api/SKILL.md`). Domains marked `NOT_APPLICABLE` are automatically skipped to avoid false missing-control claims and unnecessary token usage.
+
+> **Pure LLM Subagent Reading Fallback (Unsupported Stacks):** Check `coverage_accounting.unsupported_language_files` in `.wstg-audit/surface_map.json`. If the repository contains unsupported languages (e.g., C/C++, Rust, PHP, Ruby, C#) or oversized/custom files skipped by static parsers, delegate those paths to `research` subagents for pure LLM semantic reading so they are never silently ignored.
 
 ---
 

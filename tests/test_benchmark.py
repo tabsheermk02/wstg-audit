@@ -188,6 +188,8 @@ async def safe_sqli_search(q: str, current_user=Depends(get_current_user)):
         self.assertIn("➖ NOT_APPLICABLE", md)
         self.assertIn("⛔ BLOCKED", md)
         self.assertIn("⚪ NOT_TESTED", md)
+        self.assertIn("Penetration Testing Handoff & Assessment Limitations", md)
+        self.assertIn("qualified security professionals", md)
 
         generate_sarif_report(findings_file=findings_path, output_sarif=sarif_path)
         with open(sarif_path, "r", encoding="utf-8") as f:
@@ -195,6 +197,20 @@ async def safe_sqli_search(q: str, current_user=Depends(get_current_user)):
         self.assertEqual(sarif["version"], "2.1.0")
         self.assertEqual(len(sarif["runs"][0]["results"]), 1)
         self.assertEqual(sarif["runs"][0]["results"][0]["ruleId"], "WSTG-ATHN-04")
+
+    def test_coverage_accounting_tracks_unsupported_languages(self):
+        with open(os.path.join(self.test_dir, "main.py"), "w") as f:
+            f.write("print('ok')\n")
+        with open(os.path.join(self.test_dir, "engine.rs"), "w") as f:
+            f.write("fn main() {}\n")
+        with open(os.path.join(self.test_dir, "legacy.php"), "w") as f:
+            f.write("<?php echo 'hi'; ?>\n")
+
+        res = scan_codebase(self.test_dir)
+        cov = res["coverage_accounting"]
+        self.assertEqual(cov["files_statically_analyzed"], 1)
+        self.assertEqual(cov["unsupported_language_files"], 2)
+        self.assertEqual(cov["unsupported_extensions"], {".rs": 1, ".php": 1})
 
 
 if __name__ == "__main__":

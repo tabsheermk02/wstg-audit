@@ -178,10 +178,22 @@ def generate_report(
         except Exception:
             pass
 
+    cov = surface_data.get("coverage_accounting", {})
+    cov_line = ""
+    if cov:
+        analyzed_n = cov.get("files_statically_analyzed", 0)
+        oversized_n = cov.get("files_skipped_oversized", 0)
+        unsup_n = cov.get("unsupported_language_files", 0)
+        unsup_exts = cov.get("unsupported_extensions", {})
+        ext_str = f" ({', '.join(f'{k}:{v}' for k, v in unsup_exts.items())})" if unsup_exts else ""
+        cov_line = f"- **Coverage Accounting:** {analyzed_n} source/config files statically analyzed | {oversized_n} oversized (>2MB) skipped | {unsup_n} unsupported-language files{ext_str} (queue for LLM subagent review)"
+
     lines = [
         f"# Security Audit Report: {target_repo} @ {commit_ref}",
         f"**Audit Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ",
         "**Methodology:** OWASP Web Security Testing Guide (WSTG v4.2, with v5.0-dev alignment) & OWASP Top 10 for LLMs / GenAI  ",
+        "",
+        "> **Verification & Assurance Notice:** Automated and source-only security audits are designed to surface high-confidence leads and architectural weaknesses, not to guarantee exhaustive security coverage. Findings should be manually verified against live/staging environments for higher confidence, and **periodic manual penetration testing and independent security assessments by qualified security professionals** are strongly recommended.",
         "",
         "---",
         "",
@@ -193,6 +205,8 @@ def generate_report(
         f"- **Gateway-to-Service Mapping:** {scope_info.get('gateway_mappings_detected', f'{gateway_routes_count} gateway routes discovered via pluggable drivers')}",
         f"- **Total Attack Surface Analyzed:** {surface_data.get('total_endpoints', 'N/A')} endpoints, {surface_data.get('total_non_rest_entrypoints', 0)} non-REST entrypoints",
     ]
+    if cov_line:
+        lines.append(cov_line)
     if ledger_line:
         lines.append(ledger_line)
     lines.extend([
@@ -504,7 +518,22 @@ def generate_report(
 
         lines.append(f"| `{d_key}` | {stat['name']} | {checks_col} | {status} | {stat['critical']} | {stat['high']} | {stat['medium']} | {stat['low']} |")
 
-    lines.append("")
+    lines.extend([
+        "",
+        "---",
+        "",
+        "## 9. Penetration Testing Handoff & Assessment Limitations",
+        "",
+        "> **Important Disclaimer:** Static and AI-assisted code audits can miss runtime-only defects, WAF/proxy bypasses, race conditions under load, and complex multi-service business logic flaws. **The purpose of this scan is to help security engineers and penetration testers discover more, not to decide what they can skip.** All findings should be manually verified for higher confidence, and **periodic manual penetration testing by qualified security professionals** is recommended.",
+        "",
+        "### Attack-Surface Inventory & Blind Spots for Manual Pen-Testing",
+        f"- **Web & API Endpoints Discovered:** {surface_data.get('total_endpoints', 'N/A')} (review `surface_map.json` for full route list, including routes with 0 static flags)",
+        f"- **Non-REST Surfaces (WebSockets / PubSub):** {surface_data.get('total_non_rest_entrypoints', 0)}",
+        f"- **Infrastructure / Container Risks:** {surface_data.get('total_infra_vulnerabilities', 0)} | **Frontend DOM Sinks:** {surface_data.get('total_frontend_vulnerabilities', 0)}",
+        f"- **Unverified / Open Leads (`needs-validation`):** {len(needs_validation)} leads requiring staging/production verification",
+        "- **Recommended Independent Verification:** Run live DAST / Burp Suite / Newman checks against deployed staging endpoints for cross-tenant IDOR, rate-limit enforcement, live CORS headers, and WebSocket auth.",
+        ""
+    ])
 
     os.makedirs(os.path.dirname(os.path.abspath(output_md)), exist_ok=True)
     with open(output_md, "w", encoding="utf-8") as f:

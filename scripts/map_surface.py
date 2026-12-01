@@ -1479,6 +1479,16 @@ def scan_codebase(root_dir: str = ".", use_semgrep: bool = False) -> Dict[str, A
     frontend_vulnerabilities = []
     infra_vulnerabilities = []
 
+    supported_exts = {".py", ".ts", ".js", ".tsx", ".jsx", ".vue", ".html", ".go", ".java", ".yaml", ".yml", ".tf", ".hcl"}
+    code_like_exts = {".c", ".cc", ".cpp", ".h", ".hpp", ".rs", ".rb", ".php", ".cs", ".kt", ".kts", ".scala", ".swift", ".pl", ".sh"}
+    files_analyzed = 0
+    files_skipped_oversized = 0
+    oversized_paths: List[str] = []
+    unsupported_count = 0
+    unsupported_exts: Dict[str, int] = {}
+    unsupported_samples: List[str] = []
+    skipped_dirs_found: Set[str] = set()
+
     # 1. Discover Gateway Mappings with Pluggable Drivers
     gateway_routes, public_prefixes, gateway_topology = discover_all_gateway_mappings(root_dir)
 
@@ -1486,22 +1496,37 @@ def scan_codebase(root_dir: str = ".", use_semgrep: bool = False) -> Dict[str, A
     has_global_auth = detect_global_auth_guards(root_dir)
 
     for root, dirs, files in os.walk(root_dir):
+        for d in dirs:
+            if d.lower() in SKIP_DIRS:
+                skipped_dirs_found.add(d)
         dirs[:] = [d for d in dirs if d.lower() not in SKIP_DIRS]
         for f in files:
             fname_lower = f.lower()
             ext = os.path.splitext(f)[1].lower()
             is_dockerfile = fname_lower == "dockerfile" or fname_lower.startswith("dockerfile.")
-            if ext not in (".py", ".ts", ".js", ".tsx", ".jsx", ".vue", ".html", ".go", ".java", ".yaml", ".yml", ".tf", ".hcl") and not is_dockerfile:
+            fpath = os.path.join(root, f)
+            rel_path = os.path.relpath(fpath, root_dir).replace("\\", "/")
+
+            if ext not in supported_exts and not is_dockerfile:
+                if ext in code_like_exts:
+                    unsupported_count += 1
+                    unsupported_exts[ext] = unsupported_exts.get(ext, 0) + 1
+                    if len(unsupported_samples) < 25:
+                        unsupported_samples.append(rel_path)
                 continue
 
-            fpath = os.path.join(root, f)
             try:
                 if os.path.getsize(fpath) > 2 * 1024 * 1024:
+                    files_skipped_oversized += 1
+                    if len(oversized_paths) < 25:
+                        oversized_paths.append(rel_path)
                     continue
                 with open(fpath, "r", encoding="utf-8", errors="ignore") as src:
                     content = src.read()
             except Exception:
                 continue
+
+            files_analyzed += 1
 
             # A. Scan Infrastructure / IaC Configs
             if is_dockerfile or ext in (".yaml", ".yml", ".tf", ".hcl"):
@@ -1556,6 +1581,15 @@ def scan_codebase(root_dir: str = ".", use_semgrep: bool = False) -> Dict[str, A
             "go_native_toolchain": bool(shutil.which("go")),
             "node_toolchain": bool(shutil.which("node")),
             "semgrep": bool(shutil.which("semgrep"))
+        },
+        "coverage_accounting": {
+            "files_statically_analyzed": files_analyzed,
+            "files_skipped_oversized": files_skipped_oversized,
+            "oversized_sample_paths": oversized_paths,
+            "unsupported_language_files": unsupported_count,
+            "unsupported_extensions": unsupported_exts,
+            "unsupported_sample_paths": unsupported_samples,
+            "skipped_directory_names": sorted(skipped_dirs_found)
         },
         "total_endpoints": len(all_routes),
         "total_flagged_threats": len(flagged_threats),
