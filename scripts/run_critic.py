@@ -61,6 +61,8 @@ def _classify_finding_domain(finding: Dict[str, Any]) -> str:
         return "AUTHZ"
     if code.startswith("WSTG-INPV") or any(k in text for k in ["sql injection", "sqli", "command injection", "ssrf", "xss", "path traversal"]):
         return "INPV"
+    if any(k in text for k in ["cwe-598", "query parameter", "query string", "token exposed in url", "bearer token exposed"]):
+        return "OTHER"
     if code.startswith(("WSTG-BUSL", "WSTG-CRYP", "WSTG-ERRH", "OWASP-LLM")):
         return "OTHER"
     if code.startswith(("WSTG-ATHN", "WSTG-SESS")) or not code:
