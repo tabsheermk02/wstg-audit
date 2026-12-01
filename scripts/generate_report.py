@@ -22,7 +22,8 @@ def generate_report(
     findings_file=".wstg-audit/verified_findings.json",
     matrix_file="references/wstg_matrix.json",
     surface_map_file=".wstg-audit/surface_map.json",
-    output_md=".wstg-audit/WSTG-REPORT.md"
+    output_md=".wstg-audit/WSTG-REPORT.md",
+    profile_file=None
 ):
     script_dir = os.path.dirname(os.path.abspath(__file__))
     matrix_path = os.path.join(script_dir, "..", matrix_file) if not os.path.exists(matrix_file) else matrix_file
@@ -39,6 +40,7 @@ def generate_report(
     hardening_notes = []
     audited_domains = set()
     tested_checks = set()
+    blocked_domains = set()
     posture_summary = ""
     scope_info = {}
 
@@ -53,10 +55,26 @@ def generate_report(
                 hardening_notes = raw.get("hardening_notes", [])
                 audited_domains = set(raw.get("audited_domains", []))
                 tested_checks = set(raw.get("tested_checks", []))
+                blocked_domains = set(raw.get("blocked_domains", []))
                 posture_summary = raw.get("posture_summary", "")
                 scope_info = raw.get("scope", {})
             elif isinstance(raw, list):
                 findings = raw
+
+    # Auto-detect repo_profile.json if not specified
+    if not profile_file:
+        findings_dir = os.path.dirname(os.path.abspath(findings_file))
+        auto_profile = os.path.join(findings_dir, "repo_profile.json")
+        if os.path.exists(auto_profile):
+            profile_file = auto_profile
+
+    applicability_map = {}
+    if profile_file and os.path.exists(profile_file):
+        try:
+            with open(profile_file, "r", encoding="utf-8") as pf:
+                applicability_map = json.load(pf).get("applicability", {})
+        except Exception:
+            pass
 
     # Auto-detect surface_map.json if not specified
     if not surface_map_file or not os.path.exists(surface_map_file):
@@ -451,11 +469,19 @@ def generate_report(
         "|---|---|---|---|---|---|---|---|",
     ])
 
+    leads_by_domain = set()
+    for lead in needs_validation:
+        leads_by_domain.add(extract_domain_key(lead.get("wstg_code", "")))
+
     for d_key, stat in domain_stats.items():
         tested_n = stat.get("tested_checks_count", 0)
         total_n = stat.get("total_checks", 0)
+        app_status = applicability_map.get(d_key, {}).get("status", "APPLICABLE")
+
         if tested_n > 0:
             checks_col = f"{tested_n} / {total_n}"
+        elif app_status == "NOT_APPLICABLE" and stat["findings_count"] == 0:
+            checks_col = "N/A"
         elif stat["audited"]:
             checks_col = f"Domain-level ({total_n})"
         elif stat["findings_count"] > 0:
@@ -464,11 +490,17 @@ def generate_report(
             checks_col = f"0 / {total_n}"
 
         if stat["findings_count"] > 0:
-            status = f"🔴 VULNERABLE ({stat['findings_count']})"
+            status = f"🔴 FAIL ({stat['findings_count']})"
+        elif d_key in blocked_domains:
+            status = "⛔ BLOCKED"
+        elif app_status == "NOT_APPLICABLE":
+            status = "➖ NOT_APPLICABLE"
+        elif (tested_n > 0 and tested_n < total_n) or (d_key in leads_by_domain):
+            status = "🟡 PARTIAL"
         elif stat["audited"]:
-            status = "🟢 NO FINDINGS IN TESTED SCOPE (0 DEFECTS)"
+            status = "🟢 PASS (0 DEFECTS)"
         else:
-            status = "⚪ UNTESTED"
+            status = "⚪ NOT_TESTED"
 
         lines.append(f"| `{d_key}` | {stat['name']} | {checks_col} | {status} | {stat['critical']} | {stat['high']} | {stat['medium']} | {stat['low']} |")
 
@@ -479,6 +511,72 @@ def generate_report(
         f.write("\n".join(lines))
     print(f"Audit report generated successfully: {output_md}")
 
+
+def generate_sarif_report(
+    findings_file=".wstg-audit/verified_findings.json",
+    output_sarif=".wstg-audit/wstg-results.sarif"
+):
+    """Exports confirmed findings to SARIF 2.1.0 format for GitHub/GitLab CI integration."""
+    findings = []
+    if os.path.exists(findings_file):
+        with open(findings_file, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+            findings = raw.get("findings", []) if isinstance(raw, dict) else raw
+
+    confirmed = [f for f in findings if f.get("status", "confirmed").lower() in ("confirmed", "open")]
+    sev_map = {
+        "CRITICAL": "error",
+        "HIGH": "error",
+        "MEDIUM": "warning",
+        "LOW": "note",
+        "INFORMATIONAL": "note"
+    }
+
+    rules = {}
+    results = []
+    for f in confirmed:
+        rule_id = f.get("wstg_code", "WSTG-UNCLASSIFIED")
+        if rule_id not in rules:
+            rules[rule_id] = {
+                "id": rule_id,
+                "name": f.get("title", rule_id),
+                "shortDescription": {"text": f.get("title", rule_id)},
+                "fullDescription": {"text": f.get("root_cause", f.get("description", rule_id))},
+                "help": {"text": f.get("remediation", "")}
+            }
+        results.append({
+            "ruleId": rule_id,
+            "level": sev_map.get(f.get("severity", "MEDIUM").upper(), "warning"),
+            "message": {"text": f"{f.get('title', 'Finding')}: {f.get('description', '')}"},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": f.get("file", "unknown").replace("\\", "/")},
+                    "region": {"startLine": max(1, int(f.get("line", 1) or 1))}
+                }
+            }]
+        })
+
+    sarif = {
+        "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "wstg-audit",
+                    "informationUri": "https://github.com/tabsheermk02/wstg-audit",
+                    "rules": list(rules.values())
+                }
+            },
+            "results": results
+        }]
+    }
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_sarif)), exist_ok=True)
+    with open(output_sarif, "w", encoding="utf-8") as sf:
+        json.dump(sarif, sf, indent=2)
+    print(f"SARIF 2.1.0 report generated successfully: {output_sarif}")
+
+
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Generate Executive OWASP WSTG Compliance Report.")
@@ -486,6 +584,8 @@ if __name__ == "__main__":
     parser.add_argument("output", nargs="?", default=None, help="Path for output Markdown report")
     parser.add_argument("--matrix", default="references/wstg_matrix.json", help="Path to WSTG matrix JSON")
     parser.add_argument("--surface", default=None, help="Path to surface_map.json (auto-detected if omitted)")
+    parser.add_argument("--profile", default=None, help="Path to repo_profile.json (auto-detected if omitted)")
+    parser.add_argument("--sarif", default=None, help="Optional path to export SARIF 2.1.0 JSON")
     args = parser.parse_args()
 
     out_file = args.output
@@ -493,4 +593,12 @@ if __name__ == "__main__":
         findings_dir = os.path.dirname(os.path.abspath(args.findings))
         out_file = os.path.join(findings_dir, "WSTG-REPORT.md")
 
-    generate_report(findings_file=args.findings, matrix_file=args.matrix, surface_map_file=args.surface, output_md=out_file)
+    generate_report(
+        findings_file=args.findings,
+        matrix_file=args.matrix,
+        surface_map_file=args.surface,
+        output_md=out_file,
+        profile_file=args.profile
+    )
+    if args.sarif:
+        generate_sarif_report(findings_file=args.findings, output_sarif=args.sarif)

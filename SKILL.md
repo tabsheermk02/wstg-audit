@@ -64,22 +64,43 @@ The skill supports three operational profiles and Git diff-aware incremental aud
 
 ---
 
-## The 4-Phase Audit Workflow
+## Safety & Execution Boundaries (Mandatory)
+
+1. **Read-Only Default:** Repository auditing defaults to static source and configuration inspection. Never execute untrusted target code or modify target source files without explicit user approval.
+2. **Authorization Required:** Never run active dynamic testing or exploit payloads against external or production systems without explicit authorization.
+3. **No Production Data Modification:** Any optional dynamic verification must target isolated local or staging environments using synthetic test accounts.
+4. **Separate Patch Approval:** Remediations are proposed in reports/diffs and require explicit developer approval before being applied.
+
+---
+
+## The 5-Phase Audit Workflow
 
 ```
-[Phase 1: Polyglot Surface, Gateway & Taint Mapping]
+[Phase 0: Repository Intelligence & Applicability (discover.py)]
+                        │  (loads only relevant modules/*)
+                        ▼
+[Phase 1: Polyglot Surface, Gateway & Taint Mapping (map_surface.py)]
                         │
                         ▼
 [Phase 2: Optional Static Pre-Filter (Semgrep)]
                         │
                         ▼
-[Phase 3: Deep Logic & Authorization Verification (Trace Analysis)]
+[Phase 3: Deep Logic & Invariant Verification (CRITIC_MODE)]
                         │
                         ▼
-[Phase 4: Compliance Scorecard & Remediation Patch Generation]
+[Phase 4: Validation, 6-State Coverage Ledger & SARIF/Markdown Report]
 ```
 
 All run outputs are written to the `.wstg-audit/` directory to prevent repository root clutter.
+
+---
+
+### Phase 0: Repository Intelligence & Applicability
+Run the zero-dependency fingerprinting engine first:
+```bash
+python .agents/skills/wstg-audit/scripts/discover.py . --out .wstg-audit/repo_profile.json
+```
+Read `.wstg-audit/repo_profile.json` and **only load the `recommended_modules`** (e.g., `modules/frontend/SKILL.md`, `modules/infrastructure/SKILL.md`, `modules/web-api/SKILL.md`). Domains marked `NOT_APPLICABLE` are automatically skipped to avoid false missing-control claims and unnecessary token usage.
 
 ---
 
@@ -221,9 +242,12 @@ This guarantees zero hallucinated paths, verifies all positive line numbers agai
 python .agents/skills/wstg-audit/scripts/generate_report.py .wstg-audit/verified_findings.json .wstg-audit/WSTG-REPORT.md
 ```
 
-#### Scorecard Status Standards
+#### Scorecard Status Standards (6-State Coverage Ledger)
 | Scorecard Status | Meaning & Criteria |
 |---|---|
-| `⚪ UNTESTED` | **Domain Out of Scope / Unreviewed:** Indicates zero testing occurred—prevents mistaking uninspected areas for secure code. |
-| `🟢 SECURE` | **Actively Audited & Defended:** The domain was explicitly evaluated, handlers were audited, and all relevant security controls were verified active without defects. |
-| `🔴 VULNERABLE (X)` | **Active Vulnerabilities Confirmed:** One or more findings in this domain were validated with proven `[ENTRYPOINT] -> [SINK]` traces. |
+| `🟢 PASS` | **Audited & Defended:** Explicitly audited in scope with 0 confirmed defects (`NO FINDINGS IN TESTED SCOPE`). |
+| `🔴 FAIL (X)` | **Confirmed Vulnerabilities:** One or more findings validated with proven `[ENTRYPOINT] -> [SINK]` traces. |
+| `🟡 PARTIAL` | **Partially Tested:** Some checks in this domain ran or produced leads, but full domain coverage was not completed. |
+| `➖ NOT_APPLICABLE` | **Out of Architecture Scope:** Marked `NOT_APPLICABLE` by `discover.py` (e.g., `WSTG-SESS` on a static React library). |
+| `⚪ NOT_TESTED` | **Relevant, Not Audited:** Applicable to this repository, but not audited in this run. |
+| `⛔ BLOCKED` | **Blocked by Missing Access/Tooling:** Could not complete due to missing credentials, runtime access, or external scanner. |

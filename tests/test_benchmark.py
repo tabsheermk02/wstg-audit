@@ -94,6 +94,108 @@ async def safe_sqli_search(q: str, current_user=Depends(get_current_user)):
         critic_res = evaluate_finding_with_critic(self.test_dir, fp_candidate)
         self.assertEqual(critic_res["verdict"], "REFUTED")
 
+    def test_discover_applicability_across_archetypes(self):
+        from scripts.discover import discover_repository
+
+        # 1. React Frontend Library -> backend auth/session must be NOT_APPLICABLE
+        react_dir = os.path.join(self.test_dir, "react_lib")
+        os.makedirs(react_dir)
+        with open(os.path.join(react_dir, "package.json"), "w") as f:
+            f.write('{"name": "ui-kit", "dependencies": {"react": "^18.0.0"}}')
+        with open(os.path.join(react_dir, "Card.tsx"), "w") as f:
+            f.write('export function Card({html}) { return <div dangerouslySetInnerHTML={{__html: html}} />; }')
+
+        prof_react = discover_repository(react_dir)
+        self.assertIn("frontend-spa", prof_react["repo_types"])
+        self.assertEqual(prof_react["applicability"]["WSTG-ATHN"]["status"], "NOT_APPLICABLE")
+        self.assertEqual(prof_react["applicability"]["WSTG-SESS"]["status"], "NOT_APPLICABLE")
+        self.assertEqual(prof_react["applicability"]["FRONTEND-DOM"]["status"], "APPLICABLE")
+        self.assertIn("modules/frontend/SKILL.md", prof_react["recommended_modules"])
+
+        # 2. Go CLI tool -> WSTG-ATHN NOT_APPLICABLE, WSTG-INPV APPLICABLE
+        cli_dir = os.path.join(self.test_dir, "go_cli")
+        os.makedirs(cli_dir)
+        with open(os.path.join(cli_dir, "go.mod"), "w") as f:
+            f.write("module example.com/mycli\nrequire github.com/spf13/cobra v1.8.0\n")
+        prof_cli = discover_repository(cli_dir)
+        self.assertIn("cli-tool", prof_cli["repo_types"])
+        self.assertEqual(prof_cli["applicability"]["WSTG-ATHN"]["status"], "NOT_APPLICABLE")
+        self.assertEqual(prof_cli["applicability"]["WSTG-INPV"]["status"], "APPLICABLE")
+
+        # 3. Terraform + K8s Infra -> iac-infra
+        infra_dir = os.path.join(self.test_dir, "infra_repo")
+        os.makedirs(infra_dir)
+        with open(os.path.join(infra_dir, "main.tf"), "w") as f:
+            f.write('resource "aws_s3_bucket" "b" { acl = "public-read" }\n')
+        prof_infra = discover_repository(infra_dir)
+        self.assertIn("iac-infra", prof_infra["repo_types"])
+        self.assertEqual(prof_infra["applicability"]["INFRA-IAC"]["status"], "APPLICABLE")
+
+    def test_frontend_xss_and_infra_scanners(self):
+        with open(os.path.join(self.test_dir, "Widget.tsx"), "w") as f:
+            f.write('export const W = ({x}) => <div dangerouslySetInnerHTML={{__html: x}} />;\n')
+        with open(os.path.join(self.test_dir, "SafeWidget.tsx"), "w") as f:
+            f.write('import DOMPurify from "dompurify";\nexport const S = ({x}) => <div dangerouslySetInnerHTML={{__html: DOMPurify.sanitize(x)}} />;\n')
+        with open(os.path.join(self.test_dir, "Dockerfile"), "w") as f:
+            f.write("FROM python:3.11\nUSER root\n")
+        with open(os.path.join(self.test_dir, "deploy.yaml"), "w") as f:
+            f.write("apiVersion: apps/v1\nkind: Deployment\nspec:\n  containers:\n    - securityContext:\n        privileged: true\n")
+        with open(os.path.join(self.test_dir, "net.tf"), "w") as f:
+            f.write('cidr_blocks = ["0.0.0.0/0"]\n')
+
+        res = scan_codebase(self.test_dir)
+        self.assertEqual(res["total_frontend_vulnerabilities"], 1)
+        self.assertIn("Widget.tsx", res["frontend_vulnerabilities"][0]["file"])
+        self.assertGreaterEqual(res["total_infra_vulnerabilities"], 3)
+
+    def test_six_state_ledger_and_sarif_export(self):
+        import json
+        from scripts.generate_report import generate_report, generate_sarif_report
+
+        findings_path = os.path.join(self.test_dir, "findings.json")
+        profile_path = os.path.join(self.test_dir, "repo_profile.json")
+        report_path = os.path.join(self.test_dir, "REPORT.md")
+        sarif_path = os.path.join(self.test_dir, "results.sarif")
+
+        with open(profile_path, "w") as f:
+            json.dump({"applicability": {"WSTG-CLNT": {"status": "NOT_APPLICABLE"}}}, f)
+        with open(findings_path, "w") as f:
+            json.dump({
+                "audited_domains": ["WSTG-CRYP"],
+                "tested_checks": ["WSTG-ATHZ-01"],
+                "blocked_domains": ["WSTG-CONF"],
+                "findings": [{
+                    "wstg_code": "WSTG-ATHN-04",
+                    "severity": "CRITICAL",
+                    "status": "confirmed",
+                    "title": "Unauth Delete",
+                    "description": "Missing auth",
+                    "root_cause": "No guard",
+                    "intended_behavior": "Require auth",
+                    "file": "app.py",
+                    "line": 10,
+                    "remediation": "Add guard"
+                }]
+            }, f)
+
+        generate_report(findings_file=findings_path, output_md=report_path, profile_file=profile_path)
+        with open(report_path, "r", encoding="utf-8") as f:
+            md = f.read()
+
+        self.assertIn("🔴 FAIL (1)", md)
+        self.assertIn("🟢 PASS (0 DEFECTS)", md)
+        self.assertIn("🟡 PARTIAL", md)
+        self.assertIn("➖ NOT_APPLICABLE", md)
+        self.assertIn("⛔ BLOCKED", md)
+        self.assertIn("⚪ NOT_TESTED", md)
+
+        generate_sarif_report(findings_file=findings_path, output_sarif=sarif_path)
+        with open(sarif_path, "r", encoding="utf-8") as f:
+            sarif = json.load(f)
+        self.assertEqual(sarif["version"], "2.1.0")
+        self.assertEqual(len(sarif["runs"][0]["results"]), 1)
+        self.assertEqual(sarif["runs"][0]["results"][0]["ruleId"], "WSTG-ATHN-04")
+
 
 if __name__ == "__main__":
     unittest.main()

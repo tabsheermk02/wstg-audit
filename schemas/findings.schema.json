@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/tabsheermk02/wstg-audit/schemas/findings.schema.json",
+  "title": "WSTG-Audit Verified Findings Contract",
+  "type": "object",
+  "required": ["findings"],
+  "properties": {
+    "scope": {
+      "type": "object",
+      "properties": {
+        "repo": { "type": "string" },
+        "commit": { "type": "string" },
+        "execution_policy": { "type": "string" }
+      }
+    },
+    "audited_domains": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "tested_checks": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "blocked_domains": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "wstg_code",
+          "severity",
+          "status",
+          "title",
+          "description",
+          "root_cause",
+          "intended_behavior",
+          "file",
+          "line",
+          "trace",
+          "remediation"
+        ],
+        "properties": {
+          "wstg_code": { "type": "string" },
+          "severity": { "type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFORMATIONAL"] },
+          "status": { "type": "string", "enum": ["confirmed", "needs-validation", "needs_validation", "suppressed"] },
+          "title": { "type": "string", "minLength": 1 },
+          "description": { "type": "string", "minLength": 1 },
+          "root_cause": { "type": "string", "minLength": 1 },
+          "intended_behavior": { "type": "string", "minLength": 1 },
+          "file": { "type": "string", "minLength": 1 },
+          "line": { "type": "integer", "minimum": 1 },
+          "conditions": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "trace": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+              "type": "object",
+              "required": ["kind", "file", "line"],
+              "properties": {
+                "kind": { "type": "string", "enum": ["entrypoint", "propagation", "sink", "control"] },
+                "file": { "type": "string", "minLength": 1 },
+                "line": { "type": "integer", "minimum": 1 },
+                "scope": { "type": "string" },
+                "description": { "type": "string" }
+              }
+            }
+          },
+          "poc_language": { "type": "string" },
+          "proof_of_concept": { "type": "string" },
+          "remediation": { "type": "string", "minLength": 1 },
+          "regression_test": { "type": "string" },
+          "critic_falsification": {
+            "type": "object",
+            "required": ["verdict"],
+            "properties": {
+              "verdict": { "type": "string", "enum": ["CONFIRMED", "REFUTED", "NEEDS_FACTS"] }
+            }
+          }
+        }
+      }
+    }
+  }
+}

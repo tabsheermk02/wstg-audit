@@ -1345,6 +1345,96 @@ def detect_global_auth_guards(root_dir: str) -> bool:
                     continue
     return False
 
+def scan_file_for_frontend_xss(file_path: str, content: str, ext: str) -> List[Dict[str, Any]]:
+    """Detects DOM XSS sinks and unsafe postMessage handlers in frontend files."""
+    if ext not in (".tsx", ".jsx", ".ts", ".js", ".vue", ".html"):
+        return []
+    findings = []
+    lines = content.splitlines()
+    has_sanitizer = any(s in content.lower() for s in ["dompurify", "sanitizehtml", "xss("])
+    patterns = [
+        ("dangerouslySetInnerHTML", "HIGH", "WSTG-CLNT-01", "React dangerouslySetInnerHTML sink without DOMPurify sanitization."),
+        ("v-html", "HIGH", "WSTG-CLNT-01", "Vue v-html directive renders raw HTML without sanitization."),
+        (".innerHTML =", "HIGH", "WSTG-CLNT-01", "Direct DOM innerHTML assignment (DOM XSS sink)."),
+        (".innerHTML=", "HIGH", "WSTG-CLNT-01", "Direct DOM innerHTML assignment (DOM XSS sink)."),
+        ("document.write(", "HIGH", "WSTG-CLNT-01", "Unsafe document.write() DOM XSS sink."),
+    ]
+    for idx, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if stripped.startswith(("//", "/*", "*")):
+            continue
+        for tok, sev, code, msg in patterns:
+            if tok in line and not has_sanitizer:
+                findings.append({
+                    "file": file_path.replace("\\", "/"),
+                    "line": idx,
+                    "wstg_code": code,
+                    "severity": sev,
+                    "sink": tok,
+                    "description": msg
+                })
+    return findings
+
+
+def scan_file_for_infra_risks(file_path: str, content: str, fname_lower: str, ext: str) -> List[Dict[str, Any]]:
+    """Detects high-signal container, Kubernetes, and Terraform misconfigurations."""
+    findings = []
+    lines = content.splitlines()
+    norm_path = file_path.replace("\\", "/")
+
+    if fname_lower == "dockerfile" or fname_lower.startswith("dockerfile."):
+        has_non_root = False
+        for idx, line in enumerate(lines, 1):
+            s = line.strip()
+            if s.startswith("#"):
+                continue
+            if re.match(r"^USER\s+root\b", s, re.IGNORECASE):
+                findings.append({
+                    "file": norm_path, "line": idx, "wstg_code": "WSTG-CONF-01",
+                    "severity": "MEDIUM", "description": "Container explicitly configured to run as root (USER root)."
+                })
+            elif re.match(r"^USER\s+\S+", s, re.IGNORECASE):
+                has_non_root = True
+            if re.match(r"^(?:ENV|ARG)\s+[A-Z0-9_]*(?:SECRET|PASSWORD|TOKEN|API_KEY)\s*=\s*\S+", s, re.IGNORECASE):
+                findings.append({
+                    "file": norm_path, "line": idx, "wstg_code": "WSTG-CONF-04",
+                    "severity": "HIGH", "description": "Potential hardcoded secret in Dockerfile ENV/ARG."
+                })
+        if not has_non_root and any(re.match(r"^FROM\s+", l.strip(), re.IGNORECASE) for l in lines):
+            findings.append({
+                "file": norm_path, "line": 1, "wstg_code": "WSTG-CONF-01",
+                "severity": "LOW", "description": "Dockerfile does not declare a non-root USER."
+            })
+
+    elif ext in (".yaml", ".yml") and "apiVersion:" in content:
+        for idx, line in enumerate(lines, 1):
+            if re.search(r"\bprivileged\s*:\s*true\b", line):
+                findings.append({
+                    "file": norm_path, "line": idx, "wstg_code": "WSTG-CONF-01",
+                    "severity": "HIGH", "description": "Kubernetes container runs with privileged: true."
+                })
+            if re.search(r"\ballowPrivilegeEscalation\s*:\s*true\b", line):
+                findings.append({
+                    "file": norm_path, "line": idx, "wstg_code": "WSTG-CONF-01",
+                    "severity": "MEDIUM", "description": "Kubernetes container sets allowPrivilegeEscalation: true."
+                })
+
+    elif ext in (".tf", ".hcl"):
+        for idx, line in enumerate(lines, 1):
+            if "0.0.0.0/0" in line:
+                findings.append({
+                    "file": norm_path, "line": idx, "wstg_code": "WSTG-CONF-01",
+                    "severity": "MEDIUM", "description": "Terraform CIDR block 0.0.0.0/0 exposes resource to public Internet."
+                })
+            if re.search(r'acl\s*=\s*["\']public-read', line):
+                findings.append({
+                    "file": norm_path, "line": idx, "wstg_code": "WSTG-CONF-04",
+                    "severity": "HIGH", "description": "Terraform storage bucket configured with public-read ACL."
+                })
+
+    return findings
+
+
 def run_optional_semgrep(root_dir: str) -> List[Dict[str, Any]]:
     """
     Optional Tier-2 integration: if `semgrep` is installed and --semgrep is enabled,
@@ -1386,6 +1476,8 @@ def scan_codebase(root_dir: str = ".", use_semgrep: bool = False) -> Dict[str, A
     ai_vulnerabilities = []
     all_taint_findings = []
     non_rest_entrypoints = []
+    frontend_vulnerabilities = []
+    infra_vulnerabilities = []
 
     # 1. Discover Gateway Mappings with Pluggable Drivers
     gateway_routes, public_prefixes, gateway_topology = discover_all_gateway_mappings(root_dir)
@@ -1396,8 +1488,10 @@ def scan_codebase(root_dir: str = ".", use_semgrep: bool = False) -> Dict[str, A
     for root, dirs, files in os.walk(root_dir):
         dirs[:] = [d for d in dirs if d.lower() not in SKIP_DIRS]
         for f in files:
+            fname_lower = f.lower()
             ext = os.path.splitext(f)[1].lower()
-            if ext not in (".py", ".ts", ".js", ".tsx", ".jsx", ".go", ".java"):
+            is_dockerfile = fname_lower == "dockerfile" or fname_lower.startswith("dockerfile.")
+            if ext not in (".py", ".ts", ".js", ".tsx", ".jsx", ".vue", ".html", ".go", ".java", ".yaml", ".yml", ".tf", ".hcl") and not is_dockerfile:
                 continue
 
             fpath = os.path.join(root, f)
@@ -1409,16 +1503,27 @@ def scan_codebase(root_dir: str = ".", use_semgrep: bool = False) -> Dict[str, A
             except Exception:
                 continue
 
-            # A. Scan for AI / LLM Vulnerabilities
+            # A. Scan Infrastructure / IaC Configs
+            if is_dockerfile or ext in (".yaml", ".yml", ".tf", ".hcl"):
+                infra_vulnerabilities.extend(scan_file_for_infra_risks(fpath, content, fname_lower, ext))
+                continue
+
+            # B. Scan Frontend DOM XSS Sinks
+            if ext in (".tsx", ".jsx", ".ts", ".js", ".vue", ".html"):
+                frontend_vulnerabilities.extend(scan_file_for_frontend_xss(fpath, content, ext))
+
+            if ext in (".vue", ".html"):
+                continue
+
+            # C. Scan for AI / LLM Vulnerabilities
             ai_vulns = scan_file_for_ai_vulnerabilities(fpath, content, ext)
             ai_vulnerabilities.extend(ai_vulns)
 
-            # B. Scan Non-REST Entrypoints (WebSockets, Pub/Sub)
+            # D. Scan Non-REST Entrypoints (WebSockets, Pub/Sub)
             non_rest = scan_file_for_non_rest_entrypoints(fpath, content, ext)
             non_rest_entrypoints.extend(non_rest)
 
-            # C. Scan Web Routes
-            fname_lower = f.lower()
+            # E. Scan Web Routes
             is_web_file = any(t in fname_lower for t in ["route", "controller", "server", "app", "router", "endpoint", "api", "view"])
 
             if ext == ".py" and is_web_file:
@@ -1457,11 +1562,15 @@ def scan_codebase(root_dir: str = ".", use_semgrep: bool = False) -> Dict[str, A
         "total_taint_vulnerabilities": len(all_taint_findings),
         "total_non_rest_entrypoints": len(non_rest_entrypoints),
         "total_ai_vulnerabilities": len(ai_vulnerabilities),
+        "total_frontend_vulnerabilities": len(frontend_vulnerabilities),
+        "total_infra_vulnerabilities": len(infra_vulnerabilities),
         "total_semgrep_findings": len(semgrep_findings),
         "semgrep_findings": semgrep_findings,
         "taint_vulnerabilities": all_taint_findings,
         "non_rest_entrypoints": non_rest_entrypoints,
         "ai_vulnerabilities": ai_vulnerabilities,
+        "frontend_vulnerabilities": frontend_vulnerabilities,
+        "infra_vulnerabilities": infra_vulnerabilities,
         "flagged_threats": flagged_threats,
         "all_endpoints": all_routes
     }
