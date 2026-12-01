@@ -366,6 +366,26 @@ async def get_profile(user_id: str, current_user=Depends(require_roles(["TEACHER
         self.assertTrue(any("exceeds file length" in e for e in errors))
         self.assertTrue(any("REFUTED" in e for e in errors))
 
+    def test_vector_3_does_not_leak_from_neighboring_function(self):
+        router_file = os.path.join(self.test_dir, "mixed_router.py")
+        with open(router_file, "w") as f:
+            f.write("""
+@router.get("/protected")
+def protected_ep(auth=Depends(require_roles(["ADMIN"]))):
+    return {"ok": True}
+
+@router.get("/unprotected")
+def unprotected_ep():
+    return {"leak": True}
+
+@router.delete("/also_protected")
+def also_protected_ep(auth=Depends(require_roles(["ADMIN"]))):
+    return {"ok": True}
+""")
+        finding = {"wstg_code": "WSTG-ATHN-04", "file": "mixed_router.py", "line": 6}
+        res = evaluate_vector_3_dto_and_typing(self.test_dir, finding)
+        self.assertFalse(res.mitigating_control_found)
+
 
 if __name__ == "__main__":
     unittest.main()

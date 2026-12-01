@@ -240,12 +240,27 @@ def evaluate_vector_3_dto_and_typing(repo_dir: str, finding: Dict[str, Any]) -> 
 
     try:
         with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
-            lines = f.readlines()
+            content = f.read()
+            lines = content.splitlines(keepends=True)
 
-        # Check line surroundings for auth dependency
-        start_scan = max(0, (line_no or 1) - 10)
-        end_scan = min(len(lines), (line_no or 1) + 25)
-        snippet = "".join(lines[start_scan:end_scan])
+        target_line = line_no or 1
+        start_scan = max(0, target_line - 6)
+        end_scan = min(len(lines), target_line + 15)
+
+        # For Python files, scope strictly to the enclosing AST function + its decorators
+        if file_rel.lower().endswith(".py"):
+            try:
+                tree = ast.parse(content)
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        dec_start = min([d.lineno for d in node.decorator_list], default=node.lineno)
+                        func_end = getattr(node, "end_lineno", node.lineno) or node.lineno
+                        if dec_start <= target_line <= func_end:
+                            start_scan = max(0, dec_start - 1)
+                            end_scan = min(len(lines), func_end)
+                            break
+            except SyntaxError:
+                pass
 
         # If the handler explicitly includes an auth guard
         bug_domain = _classify_finding_domain(finding)
