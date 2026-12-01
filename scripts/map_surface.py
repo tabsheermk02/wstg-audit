@@ -34,6 +34,8 @@ import ast
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -989,12 +991,17 @@ def analyze_go_file(file_path: str) -> List[Dict[str, Any]]:
 # 7. SYNTAX-AWARE JAVA / SPRING BOOT PARSER
 # ======================================================================
 
-RE_SPRING_CONTROLLER = re.compile(r"""@(RestController|Controller)""")
-RE_SPRING_CLASS_MAPPING = re.compile(r"""@RequestMapping\s*\(\s*(?:(?:value|path)\s*=\s*)?["']([^"']+)["']""", re.IGNORECASE)
-RE_SPRING_MAPPING = re.compile(r"""@(GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|RequestMapping)\s*\(\s*(?:(?:value|path)\s*=\s*)?["']([^"']+)["']""", re.IGNORECASE)
-RE_SPRING_AUTH = re.compile(r"""@(PreAuthorize|Secured|RolesAllowed)""")
+RE_SPRING_CONTROLLER = re.compile(r"""@(RestController|Controller)\b""")
+RE_SPRING_CLASS_MAPPING = re.compile(r"""@RequestMapping\s*\(\s*(?:(?:value|path)\s*=\s*)?["']([^"']+)["']""", re.IGNORECASE | re.DOTALL)
+RE_SPRING_MAPPING = re.compile(r"""@(GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|RequestMapping)\s*(?:\(\s*(?:(?:value|path)\s*=\s*)?["']([^"']*)["'])?""", re.IGNORECASE | re.DOTALL)
+RE_SPRING_AUTH = re.compile(r"""@(PreAuthorize|Secured|RolesAllowed)\b""")
+RE_JAVA_PARAM = re.compile(r"""(?:@PathVariable|@RequestParam)[^,)]*?\b([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:,|\))""")
 
 def analyze_java_file(file_path: str) -> List[Dict[str, Any]]:
+    """
+    Structural Java/Spring Boot parser using brace-depth tracking and
+    multi-line annotation buffering (handles multi-line @RequestMapping/@PreAuthorize).
+    """
     routes = []
     try:
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -1006,44 +1013,115 @@ def analyze_java_file(file_path: str) -> List[Dict[str, Any]]:
     if not RE_SPRING_CONTROLLER.search(content):
         return routes
 
-    class_idx = content.find("class ")
     class_prefix = ""
     has_class_auth = False
-    class_line_no = 0
-    if class_idx != -1:
-        class_line_no = content[:class_idx].count("\n") + 1
-        pre_class = content[:class_idx]
-        class_m = RE_SPRING_CLASS_MAPPING.search(pre_class)
-        if class_m:
-            class_prefix = class_m.group(1).rstrip("/")
-        has_class_auth = bool(RE_SPRING_AUTH.search(pre_class))
+    brace_depth = 0
+    pending_annotations: List[Tuple[int, str]] = []
+    in_block_comment = False
 
-    for line_no, line in enumerate(lines, 1):
-        if line.strip().startswith(("//", "/*", "*")) or (class_line_no and line_no <= class_line_no):
+    idx = 0
+    total_lines = len(lines)
+    while idx < total_lines:
+        raw_line = lines[idx]
+        stripped = raw_line.strip()
+        line_no = idx + 1
+
+        # Handle block comments cleanly
+        if in_block_comment:
+            if "*/" in stripped:
+                in_block_comment = False
+            idx += 1
             continue
-        m = RE_SPRING_MAPPING.search(line)
-        if m:
-            anno = m.group(1).upper()
-            verb = "GET" if "GET" in anno else "POST" if "POST" in anno else "PUT" if "PUT" in anno else "DELETE" if "DELETE" in anno else "ALL"
-            raw_path = m.group(2)
-            full_path = f"{class_prefix}{raw_path if raw_path.startswith('/') else '/' + raw_path}"
+        if stripped.startswith("/*"):
+            if "*/" not in stripped:
+                in_block_comment = True
+            idx += 1
+            continue
+        if stripped.startswith("//") or not stripped:
+            idx += 1
+            continue
 
-            surrounding = "".join(lines[max(0, line_no - 6):line_no])
-            has_auth = has_class_auth or bool(RE_SPRING_AUTH.search(surrounding))
+        # Collect multi-line annotations starting with @
+        if stripped.startswith("@") and brace_depth <= 1:
+            ann_buf = stripped
+            ann_start_line = line_no
+            paren_bal = ann_buf.count("(") - ann_buf.count(")")
+            while paren_bal > 0 and idx + 1 < total_lines:
+                idx += 1
+                next_s = lines[idx].strip()
+                ann_buf += " " + next_s
+                paren_bal += next_s.count("(") - next_s.count(")")
+            pending_annotations.append((ann_start_line, ann_buf))
+            idx += 1
+            continue
 
-            routes.append(classify_route(
-                file_path=file_path,
-                line=line_no,
-                function=f"Spring_{verb}",
-                method=verb,
-                path=full_path,
-                auth_guards=["@PreAuthorize/@Secured"] if has_auth else [],
-                has_user_check=has_auth,
-                has_tenant_check=False,
-                trusts_raw_headers=False,
-                is_gateway_exposed=True,
-                stack="java-spring"
-            ))
+        # Class declaration at brace_depth == 0
+        if brace_depth == 0 and re.search(r"\bclass\s+[A-Za-z_][A-Za-z0-9_]*", stripped):
+            class_ann_text = "\n".join(a for _, a in pending_annotations)
+            class_m = RE_SPRING_CLASS_MAPPING.search(class_ann_text)
+            if class_m:
+                class_prefix = class_m.group(1).rstrip("/")
+            has_class_auth = bool(RE_SPRING_AUTH.search(class_ann_text))
+            pending_annotations.clear()
+
+        # Method declaration at brace_depth == 1 with pending mapping annotations
+        elif brace_depth == 1 and pending_annotations and "(" in stripped and not stripped.endswith(";"):
+            ann_text = "\n".join(a for _, a in pending_annotations)
+            m = RE_SPRING_MAPPING.search(ann_text)
+            if m:
+                anno = m.group(1).upper()
+                verb = (
+                    "GET" if "GET" in anno else
+                    "POST" if "POST" in anno else
+                    "PUT" if "PUT" in anno else
+                    "DELETE" if "DELETE" in anno else
+                    "PATCH" if "PATCH" in anno else "ALL"
+                )
+                raw_path = m.group(2) or ""
+                if raw_path and not raw_path.startswith("/"):
+                    raw_path = "/" + raw_path
+                full_path = f"{class_prefix}{raw_path}" or "/"
+
+                # Gather full method signature for param extraction
+                sig_buf = stripped
+                sig_idx = idx
+                sig_paren = sig_buf.count("(") - sig_buf.count(")")
+                while sig_paren > 0 and sig_idx + 1 < total_lines:
+                    sig_idx += 1
+                    sig_buf += " " + lines[sig_idx].strip()
+                    sig_paren += lines[sig_idx].count("(") - lines[sig_idx].count(")")
+
+                route_params = [pm.group(1).lower() for pm in RE_JAVA_PARAM.finditer(sig_buf)]
+                has_auth = has_class_auth or bool(RE_SPRING_AUTH.search(ann_text))
+
+                # Extract method name
+                m_name = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", sig_buf)
+                func_name = m_name.group(1) if m_name else f"Spring_{verb}"
+
+                # Map annotation line
+                mapping_line = next((ln for ln, txt in pending_annotations if RE_SPRING_MAPPING.search(txt)), line_no)
+
+                routes.append(classify_route(
+                    file_path=file_path,
+                    line=mapping_line,
+                    function=func_name,
+                    method=verb,
+                    path=full_path,
+                    auth_guards=["@PreAuthorize/@Secured"] if has_auth else [],
+                    has_user_check=has_auth,
+                    has_tenant_check=False,
+                    trusts_raw_headers=False,
+                    is_gateway_exposed=True,
+                    stack="java-spring",
+                    route_params=route_params
+                ))
+            pending_annotations.clear()
+        elif brace_depth == 1 and ";" in stripped:
+            # Field declaration inside class; clear any field annotations like @Autowired
+            pending_annotations.clear()
+
+        brace_depth += stripped.count("{") - stripped.count("}")
+        idx += 1
 
     return routes
 
@@ -1267,7 +1345,42 @@ def detect_global_auth_guards(root_dir: str) -> bool:
                     continue
     return False
 
-def scan_codebase(root_dir: str = ".") -> Dict[str, Any]:
+def run_optional_semgrep(root_dir: str) -> List[Dict[str, Any]]:
+    """
+    Optional Tier-2 integration: if `semgrep` is installed and --semgrep is enabled,
+    runs Semgrep with auto OWASP rules and returns normalized findings.
+    """
+    semgrep_bin = shutil.which("semgrep")
+    if not semgrep_bin:
+        return []
+    try:
+        proc = subprocess.run(
+            [semgrep_bin, "--config", "auto", "--json", "--quiet", root_dir],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            encoding="utf-8",
+            errors="ignore"
+        )
+        if not proc.stdout.strip():
+            return []
+        raw = json.loads(proc.stdout)
+        normalized = []
+        for item in raw.get("results", []):
+            extra = item.get("extra", {})
+            normalized.append({
+                "rule_id": item.get("check_id", "semgrep-rule"),
+                "file": os.path.relpath(item.get("path", ""), root_dir).replace("\\", "/"),
+                "line": item.get("start", {}).get("line", 1),
+                "severity": extra.get("severity", "WARNING").upper(),
+                "message": extra.get("message", "")
+            })
+        return normalized
+    except Exception:
+        return []
+
+
+def scan_codebase(root_dir: str = ".", use_semgrep: bool = False) -> Dict[str, Any]:
     all_routes = []
     flagged_threats = []
     ai_vulnerabilities = []
@@ -1326,15 +1439,26 @@ def scan_codebase(root_dir: str = ".") -> Dict[str, Any]:
         if r["threat_flags"]:
             flagged_threats.append(r)
 
+    semgrep_findings = run_optional_semgrep(root_dir) if use_semgrep else []
+
     return {
         "gateway_routes_discovered": len(public_prefixes),
         "gateway_topology": gateway_topology,
         "global_auth_enforced": has_global_auth,
+        "available_native_parsers": {
+            "python_ast": True,
+            "java_structural": True,
+            "go_native_toolchain": bool(shutil.which("go")),
+            "node_toolchain": bool(shutil.which("node")),
+            "semgrep": bool(shutil.which("semgrep"))
+        },
         "total_endpoints": len(all_routes),
         "total_flagged_threats": len(flagged_threats),
         "total_taint_vulnerabilities": len(all_taint_findings),
         "total_non_rest_entrypoints": len(non_rest_entrypoints),
         "total_ai_vulnerabilities": len(ai_vulnerabilities),
+        "total_semgrep_findings": len(semgrep_findings),
+        "semgrep_findings": semgrep_findings,
         "taint_vulnerabilities": all_taint_findings,
         "non_rest_entrypoints": non_rest_entrypoints,
         "ai_vulnerabilities": ai_vulnerabilities,
@@ -1348,12 +1472,13 @@ if __name__ == "__main__":
     parser.add_argument("target", nargs="?", default=".", help="Root of codebase to scan")
     parser.add_argument("out_pos", nargs="?", default=None, help="Output JSON path (positional)")
     parser.add_argument("--out", default=None, help="Output JSON path (flag)")
+    parser.add_argument("--semgrep", action="store_true", help="Run optional Semgrep scan if installed")
     args = parser.parse_args()
 
     target = args.target
     out = args.out or args.out_pos or os.path.join(".wstg-audit", "surface_map.json")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    result = scan_codebase(target)
+    result = scan_codebase(target, use_semgrep=args.semgrep)
     with open(out, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2)
     print(f"Polyglot + Gateway-Aware Surface Analysis Complete (v2.0):")

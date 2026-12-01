@@ -38,6 +38,7 @@ def generate_report(
     positive_patterns = []
     hardening_notes = []
     audited_domains = set()
+    tested_checks = set()
     posture_summary = ""
     scope_info = {}
 
@@ -51,6 +52,7 @@ def generate_report(
                 positive_patterns = raw.get("positive_patterns", [])
                 hardening_notes = raw.get("hardening_notes", [])
                 audited_domains = set(raw.get("audited_domains", []))
+                tested_checks = set(raw.get("tested_checks", []))
                 posture_summary = raw.get("posture_summary", "")
                 scope_info = raw.get("scope", {})
             elif isinstance(raw, list):
@@ -82,23 +84,26 @@ def generate_report(
     confirmed_findings = [f for f in findings if f.get("status", "confirmed").lower() in ("confirmed", "open")]
     suppressed_findings = [f for f in findings if f.get("status", "").lower() in ("suppressed", "refuted")]
 
-    # Track all domains present in findings and leads
-    for item in confirmed_findings + needs_validation:
-        code = item.get("wstg_code", "")
-        audited_domains.add(extract_domain_key(code))
+    # Map explicit tested_checks to their domains without falsely inferring full domain coverage from a single finding
+    checks_by_domain = {}
+    for chk in tested_checks:
+        d_key = extract_domain_key(chk)
+        checks_by_domain.setdefault(d_key, set()).add(chk)
 
     # Calculate domain stats
     domain_stats = {}
     for d_key, d_info in matrix.items():
+        explicit_checks = checks_by_domain.get(d_key, set())
         domain_stats[d_key] = {
             "name": d_info.get("name", d_key),
             "total_checks": len(d_info.get("checks", {})),
+            "tested_checks_count": len(explicit_checks),
             "findings_count": 0,
             "critical": 0,
             "high": 0,
             "medium": 0,
             "low": 0,
-            "audited": d_key in audited_domains,
+            "audited": (d_key in audited_domains) or (len(explicit_checks) > 0),
             "findings": []
         }
 
@@ -108,15 +113,17 @@ def generate_report(
         sev = f.get("severity", "MEDIUM").upper()
 
         if domain_key not in domain_stats:
+            explicit_checks = checks_by_domain.get(domain_key, set())
             domain_stats[domain_key] = {
                 "name": domain_key,
                 "total_checks": 1,
+                "tested_checks_count": len(explicit_checks),
                 "findings_count": 0,
                 "critical": 0,
                 "high": 0,
                 "medium": 0,
                 "low": 0,
-                "audited": True,
+                "audited": (domain_key in audited_domains) or (len(explicit_checks) > 0),
                 "findings": []
             }
 
@@ -156,7 +163,7 @@ def generate_report(
     lines = [
         f"# Security Audit Report: {target_repo} @ {commit_ref}",
         f"**Audit Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  ",
-        "**Methodology:** OWASP Web Security Testing Guide (WSTG v4.2 / v5) & OWASP Top 10 for LLMs / GenAI  ",
+        "**Methodology:** OWASP Web Security Testing Guide (WSTG v4.2, with v5.0-dev alignment) & OWASP Top 10 for LLMs / GenAI  ",
         "",
         "---",
         "",
@@ -440,11 +447,22 @@ def generate_report(
         "",
         "## 8. OWASP WSTG & LLM Compliance Scorecard",
         "",
-        "| WSTG Domain | Category Name | Status | Critical | High | Medium | Low |",
-        "|---|---|---|---|---|---|---|",
+        "| WSTG Domain | Category Name | Checks Tested | Status | Critical | High | Medium | Low |",
+        "|---|---|---|---|---|---|---|---|",
     ])
 
     for d_key, stat in domain_stats.items():
+        tested_n = stat.get("tested_checks_count", 0)
+        total_n = stat.get("total_checks", 0)
+        if tested_n > 0:
+            checks_col = f"{tested_n} / {total_n}"
+        elif stat["audited"]:
+            checks_col = f"Domain-level ({total_n})"
+        elif stat["findings_count"] > 0:
+            checks_col = "Partial (finding-derived)"
+        else:
+            checks_col = f"0 / {total_n}"
+
         if stat["findings_count"] > 0:
             status = f"🔴 VULNERABLE ({stat['findings_count']})"
         elif stat["audited"]:
@@ -452,7 +470,7 @@ def generate_report(
         else:
             status = "⚪ UNTESTED"
 
-        lines.append(f"| `{d_key}` | {stat['name']} | {status} | {stat['critical']} | {stat['high']} | {stat['medium']} | {stat['low']} |")
+        lines.append(f"| `{d_key}` | {stat['name']} | {checks_col} | {status} | {stat['critical']} | {stat['high']} | {stat['medium']} | {stat['low']} |")
 
     lines.append("")
 

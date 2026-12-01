@@ -441,6 +441,34 @@ async def ws_notifications(websocket: WebSocket):
         self.assertFalse(is_valid)
         self.assertTrue(any("Missing mandatory 'regression_test'" in e for e in errors))
 
+    def test_java_multiline_annotation_and_params(self):
+        fpath = os.path.join(self.test_dir, "StudentController.java")
+        content = """
+@RestController
+@RequestMapping(
+    value = "/api/students"
+)
+public class StudentController {
+    @GetMapping(
+        path = "/{studentId}"
+    )
+    public Student getStudent(
+        @PathVariable String studentId
+    ) {
+        return service.find(studentId);
+    }
+}
+"""
+        with open(fpath, "w", encoding="utf-8") as f:
+            f.write(content)
+
+        routes = analyze_java_file(fpath)
+        self.assertEqual(len(routes), 1)
+        self.assertEqual(routes[0]["method"], "GET")
+        self.assertEqual(routes[0]["path"], "/api/students/{studentId}")
+        self.assertEqual(routes[0]["function"], "getStudent")
+        self.assertTrue(any("Public Parameter Lookup without Auth" in f for f in routes[0]["threat_flags"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -298,6 +298,74 @@ async def create_item(current_user=Depends(get_current_user)):
         self.assertIn("critic_falsification", f_updated)
         self.assertEqual(f_updated["critic_falsification"]["verdict"], "REFUTED")
 
+    def test_critic_does_not_suppress_bola_with_auth_guard(self):
+        # An endpoint WITH Depends(require_roles(["TEACHER"])) is authenticated,
+        # but that does NOT mitigate a BOLA / IDOR (WSTG-ATHZ-02) finding!
+        router_file = os.path.join(self.test_dir, "profile_router.py")
+        with open(router_file, "w") as f:
+            f.write("""
+@router.get("/profile/{user_id}")
+async def get_profile(user_id: str, current_user=Depends(require_roles(["TEACHER"]))):
+    return db.load_profile(user_id)
+""")
+        finding = {
+            "wstg_code": "WSTG-ATHZ-02",
+            "severity": "HIGH",
+            "title": "BOLA / IDOR on Student Profile",
+            "description": "Any authenticated teacher can read any student profile across rosters.",
+            "root_cause": "Route checks role TEACHER but lacks classroom roster ownership check.",
+            "intended_behavior": "Teacher can only read profiles of students in their roster.",
+            "remediation": "Verify teacher-student roster mapping before returning profile.",
+            "proof_of_concept": "GET /profile/student-999 HTTP/1.1",
+            "file": "profile_router.py",
+            "line": 3,
+            "status": "confirmed",
+            "conditions": ["Authenticated teacher token"],
+            "trace": [
+                {"kind": "entrypoint", "file": "profile_router.py", "line": 3, "scope": "get_profile", "description": "GET /profile/{user_id}"},
+                {"kind": "sink", "file": "profile_router.py", "line": 4, "scope": "db.load_profile", "description": "Loads arbitrary user_id"}
+            ]
+        }
+        eval_result = evaluate_finding_with_critic(self.test_dir, finding)
+        self.assertEqual(eval_result["verdict"], "CONFIRMED")
+        self.assertEqual(eval_result["disposition_decision"], "PROMOTE_TO_CONFIRMED")
+        self.assertEqual(len(eval_result["seven_question_gate"]["gate_checks"]), 7)
+
+    def test_validate_findings_catches_refuted_status_and_bad_trace_line(self):
+        target_file = os.path.join(self.test_dir, "app.py")
+        with open(target_file, "w") as f:
+            f.write("def handler():\n    pass\n")
+
+        bad_findings = os.path.join(self.test_dir, "bad.json")
+        with open(bad_findings, "w") as f:
+            json.dump({
+                "findings": [
+                    {
+                        "wstg_code": "WSTG-ATHN-04",
+                        "severity": "HIGH",
+                        "status": "confirmed",
+                        "title": "Unauth endpoint",
+                        "description": "Missing auth check",
+                        "root_cause": "No guard",
+                        "intended_behavior": "Require auth",
+                        "remediation": "Add guard",
+                        "regression_test": "test_401()",
+                        "file": "app.py",
+                        "line": 1,
+                        "trace": [
+                            {"kind": "entrypoint", "file": "app.py", "line": 1, "scope": "handler", "description": "Entry"},
+                            {"kind": "sink", "file": "app.py", "line": 999, "scope": "handler", "description": "Out of bounds line"}
+                        ],
+                        "critic_falsification": {"verdict": "REFUTED"}
+                    }
+                ]
+            }, f)
+
+        is_valid, errors, _ = validate_findings_file(bad_findings, repo_dir=self.test_dir, require_critic=True)
+        self.assertFalse(is_valid)
+        self.assertTrue(any("exceeds file length" in e for e in errors))
+        self.assertTrue(any("REFUTED" in e for e in errors))
+
 
 if __name__ == "__main__":
     unittest.main()

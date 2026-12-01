@@ -29,7 +29,8 @@ def validate_finding_record(
     finding: Dict[str, Any],
     index: int,
     repo_dir: str,
-    file_cache: Dict[str, int]
+    file_cache: Dict[str, int],
+    require_critic: bool = False
 ) -> Tuple[List[str], List[str]]:
     """
     Validates a single finding record.
@@ -97,17 +98,43 @@ def validate_finding_record(
         if "sink" not in kinds:
             errors.append(f"{prefix}: Trace is missing a 'sink' step")
 
+        seen_steps = set()
         for s_idx, step in enumerate(trace, 1):
             s_kind = step.get("kind", "").lower()
             if s_kind not in VALID_TRACE_KINDS:
                 errors.append(f"{prefix} Trace Step #{s_idx}: Invalid kind '{s_kind}'. Must be one of {sorted(VALID_TRACE_KINDS)}")
             s_file = step.get("file", "")
+            s_line = step.get("line")
+            s_scope = str(step.get("scope", "")).strip()
+            s_desc = str(step.get("description", "")).strip()
+
+            if not s_scope and not s_desc:
+                errors.append(f"{prefix} Trace Step #{s_idx}: Must specify a non-empty 'scope' or 'description' for semantic connectivity.")
+
             if not s_file:
                 errors.append(f"{prefix} Trace Step #{s_idx}: Missing file path")
             else:
                 s_full_path = os.path.join(repo_dir, s_file)
                 if not os.path.exists(s_full_path):
                     errors.append(f"{prefix} Trace Step #{s_idx}: Cited trace file does not exist: '{s_file}'")
+                else:
+                    if s_file not in file_cache:
+                        try:
+                            with open(s_full_path, "r", encoding="utf-8", errors="ignore") as tf:
+                                file_cache[s_file] = len(tf.readlines())
+                        except Exception as e:
+                            file_cache[s_file] = 0
+                            errors.append(f"{prefix} Trace Step #{s_idx}: Could not read trace file '{s_file}': {e}")
+                    s_max_lines = file_cache.get(s_file, 0)
+                    if not isinstance(s_line, int) or s_line < 1:
+                        errors.append(f"{prefix} Trace Step #{s_idx}: Invalid line number {s_line} in '{s_file}'. Must be positive integer.")
+                    elif s_max_lines > 0 and s_line > s_max_lines:
+                        errors.append(f"{prefix} Trace Step #{s_idx}: Line number {s_line} exceeds file length ({s_max_lines} lines) in '{s_file}'")
+
+            step_sig = (s_file, s_line, s_desc)
+            if s_kind in ("entrypoint", "sink") and step_sig in seen_steps and len(trace) <= 2:
+                errors.append(f"{prefix} Trace Step #{s_idx}: Duplicate placeholder step identical to prior step ({s_file}:{s_line}).")
+            seen_steps.add(step_sig)
 
     # 5. Conditions & Regression Test Specification
     conditions = finding.get("conditions", [])
@@ -123,22 +150,28 @@ def validate_finding_record(
         else:
             warnings.append(f"{prefix}: Missing 'regression_test' specification. Recommended to specify automated test assertion.")
 
-    # 6. Critic Falsification Metadata (Validated if present)
+    # 6. Critic Falsification Metadata & Status Consistency
     critic = finding.get("critic_falsification")
-    if critic is not None:
+    if critic is None:
+        if require_critic and status == "confirmed":
+            errors.append(f"{prefix}: Missing mandatory 'critic_falsification' metadata (--require-critic active).")
+    else:
         if not isinstance(critic, dict):
             errors.append(f"{prefix}: 'critic_falsification' must be an object")
         else:
             c_verdict = critic.get("verdict", "")
             if c_verdict not in ("CONFIRMED", "REFUTED", "NEEDS_FACTS"):
                 errors.append(f"{prefix}: Invalid critic verdict '{c_verdict}'. Must be CONFIRMED, REFUTED, or NEEDS_FACTS.")
+            elif status == "confirmed" and c_verdict == "REFUTED":
+                errors.append(f"{prefix}: Status is 'confirmed' but critic_falsification verdict is 'REFUTED'. Run 'run_critic.py --apply-verdicts' to synchronize.")
 
     return errors, warnings
 
 
 def validate_findings_file(
     findings_path: str = ".wstg-audit/verified_findings.json",
-    repo_dir: Optional[str] = None
+    repo_dir: Optional[str] = None,
+    require_critic: bool = False
 ) -> Tuple[bool, List[str], List[str]]:
     if not os.path.exists(findings_path):
         return False, [f"Findings file not found: '{findings_path}'"], []
@@ -167,7 +200,7 @@ def validate_findings_file(
     file_cache: Dict[str, int] = {}
 
     for idx, f in enumerate(findings, 1):
-        errs, warns = validate_finding_record(f, idx, repo_dir, file_cache)
+        errs, warns = validate_finding_record(f, idx, repo_dir, file_cache, require_critic=require_critic)
         all_errors.extend(errs)
         all_warnings.extend(warns)
 
@@ -179,6 +212,7 @@ def main():
     parser = argparse.ArgumentParser(description="Deterministic Invariant and Finding Schema Validator.")
     parser.add_argument("findings", nargs="?", default=".wstg-audit/verified_findings.json", help="Path to findings JSON")
     parser.add_argument("--repo-dir", default=None, help="Root directory of target repository")
+    parser.add_argument("--require-critic", action="store_true", help="Require critic_falsification metadata on confirmed findings")
     args = parser.parse_args()
 
     abs_findings = os.path.abspath(args.findings)
@@ -189,7 +223,7 @@ def main():
         else:
             resolved_repo = os.path.dirname(abs_findings) or "."
 
-    is_valid, errors, warnings = validate_findings_file(args.findings, resolved_repo)
+    is_valid, errors, warnings = validate_findings_file(args.findings, resolved_repo, require_critic=args.require_critic)
 
     print("=================================================================")
     print("  OWASP WSTG Findings & Invariant Schema Validator (v2.0)        ")

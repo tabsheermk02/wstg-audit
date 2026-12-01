@@ -49,6 +49,25 @@ class FalsificationResult:
         }
 
 
+def _classify_finding_domain(finding: Dict[str, Any]) -> str:
+    """
+    Classifies a finding into AUTHN, AUTHZ, INPV, or OTHER so the critic only
+    accepts mitigating controls that actually prevent the claimed bug class.
+    """
+    code = (finding.get("wstg_code") or "").upper()
+    text = f"{finding.get('title', '')} {finding.get('description', '')}".lower()
+
+    if code.startswith(("WSTG-ATHZ", "WSTG-IDMT")) or any(k in text for k in ["bola", "idor", "coarse scoping", "cross-tenant", "ownership"]):
+        return "AUTHZ"
+    if code.startswith("WSTG-INPV") or any(k in text for k in ["sql injection", "sqli", "command injection", "ssrf", "xss", "path traversal"]):
+        return "INPV"
+    if code.startswith(("WSTG-BUSL", "WSTG-CRYP", "WSTG-ERRH", "OWASP-LLM")):
+        return "OTHER"
+    if code.startswith(("WSTG-ATHN", "WSTG-SESS")) or not code:
+        return "AUTHN"
+    return "OTHER"
+
+
 def evaluate_vector_1_gateway(repo_dir: str, finding: Dict[str, Any]) -> FalsificationResult:
     """Vector 1: Upstream Gateway & Reverse Proxy Rewrites"""
     res = FalsificationResult("Vector 1: Upstream Gateway & Reverse Proxy Rewrites")
@@ -109,10 +128,15 @@ def evaluate_vector_1_gateway(repo_dir: str, finding: Dict[str, Any]) -> Falsifi
                         
                         matches_target = service_match or path_match
                         if matches_target and any(auth_tok in surrounding.lower() for auth_tok in ["auth=", "guard=", "require_auth", "dependencies=[depends"]):
-                            res.mitigating_control_found = True
+                            bug_domain = _classify_finding_domain(finding)
                             res.evidence_file = rel_gw
                             res.evidence_line = idx
-                            res.details = f"Gateway route mapping enforces perimeter authentication in '{rel_gw}' at line {idx}."
+                            if bug_domain == "AUTHN":
+                                res.mitigating_control_found = True
+                                res.details = f"Gateway route mapping enforces perimeter authentication in '{rel_gw}' at line {idx}."
+                            else:
+                                res.mitigating_control_found = False
+                                res.details = f"Gateway auth mapping found in '{rel_gw}' at line {idx}, but perimeter authentication alone does not mitigate {bug_domain} vulnerabilities."
                             return res
         except Exception:
             continue
@@ -156,30 +180,43 @@ def evaluate_vector_2_middlewares(repo_dir: str, finding: Dict[str, Any]) -> Fal
                         with open(full_p, "r", encoding="utf-8", errors="ignore") as pf:
                             content = pf.read()
                             lines = content.splitlines()
+                        bug_domain = _classify_finding_domain(finding)
                         for idx, line in enumerate(lines, 1):
                             # In NestJS: APP_GUARD enforces global auth UNLESS @Public() is used
                             if "APP_GUARD" in line or "UseGuards(JwtAuthGuard" in line:
                                 if not has_public_override:
-                                    res.mitigating_control_found = True
                                     res.evidence_file = rel_p
                                     res.evidence_line = idx
-                                    res.details = f"Global security guard '{line.strip()}' registered in '{rel_p}' (no @Public() override found)."
+                                    if bug_domain == "AUTHN":
+                                        res.mitigating_control_found = True
+                                        res.details = f"Global security guard '{line.strip()}' registered in '{rel_p}' (no @Public() override found)."
+                                    else:
+                                        res.mitigating_control_found = False
+                                        res.details = f"Global auth guard in '{rel_p}' does not mitigate {bug_domain} (authorization/injection/logic) flaws."
                                     return res
                                 else:
                                     res.details = f"Global guard in '{rel_p}' is explicitly bypassed by '@Public()' decorator on target controller."
                             # In Spring: SecurityFilterChain requiring authenticated()
                             elif "SecurityFilterChain" in line and any(a in content for a in [".authenticated()", "anyRequest().authenticated()"]):
-                                res.mitigating_control_found = True
                                 res.evidence_file = rel_p
                                 res.evidence_line = idx
-                                res.details = f"Spring SecurityFilterChain enforces global authentication in '{rel_p}'."
+                                if bug_domain == "AUTHN":
+                                    res.mitigating_control_found = True
+                                    res.details = f"Spring SecurityFilterChain enforces global authentication in '{rel_p}'."
+                                else:
+                                    res.mitigating_control_found = False
+                                    res.details = f"Spring SecurityFilterChain in '{rel_p}' enforces authentication, which does not mitigate {bug_domain} flaws."
                                 return res
                             # Global security middleware in Python/Node/Go
                             elif any(g in line for g in ["add_middleware(AuthenticationMiddleware", "add_middleware(SessionMiddleware", "app.use(auth", "app.use(jwt", "r.Use(AuthMiddleware"]):
-                                res.mitigating_control_found = True
                                 res.evidence_file = rel_p
                                 res.evidence_line = idx
-                                res.details = f"Global security middleware registered in '{rel_p}' at line {idx}."
+                                if bug_domain == "AUTHN":
+                                    res.mitigating_control_found = True
+                                    res.details = f"Global security middleware registered in '{rel_p}' at line {idx}."
+                                else:
+                                    res.mitigating_control_found = False
+                                    res.details = f"Global middleware in '{rel_p}' only checks session/authentication, not {bug_domain} invariants."
                                 return res
                     except Exception:
                         continue
@@ -209,14 +246,19 @@ def evaluate_vector_3_dto_and_typing(repo_dir: str, finding: Dict[str, Any]) -> 
         snippet = "".join(lines[start_scan:end_scan])
 
         # If the handler explicitly includes an auth guard
+        bug_domain = _classify_finding_domain(finding)
         auth_tokens = ["depends(get_current_user", "depends(require_roles", "require_user", "current_user", "@useguards", "@rolesallowed"]
         for idx in range(start_scan, end_scan):
             line_str = lines[idx].lower()
             if any(tok in line_str for tok in auth_tokens):
-                res.mitigating_control_found = True
                 res.evidence_file = file_rel
                 res.evidence_line = idx + 1
-                res.details = f"Handler definition at line {idx + 1} binds explicit authentication dependency: '{lines[idx].strip()}'."
+                if bug_domain == "AUTHN":
+                    res.mitigating_control_found = True
+                    res.details = f"Handler definition at line {idx + 1} binds explicit authentication dependency: '{lines[idx].strip()}'."
+                else:
+                    res.mitigating_control_found = False
+                    res.details = f"Handler at line {idx + 1} binds auth dependency '{lines[idx].strip()}', but authentication alone does not prevent {bug_domain} flaws."
                 return res
 
     except Exception as e:
@@ -323,9 +365,11 @@ def evaluate_7_question_gate(repo_dir: str, finding: Dict[str, Any]) -> Dict[str
     harmful_keywords = [
         "delete", "overwrite", "bypass", "unauthenticated", "leak", "brute",
         "idor", "bola", "rce", "injection", "ssrf", "dos", "denial",
-        "enumeration", "predictable", "purge", "arbitrary", "exposure", "unbounded"
+        "enumeration", "predictable", "purge", "arbitrary", "exposure", "unbounded",
+        "cross-tenant", "privilege", "token", "secret", "unauthorized"
     ]
-    has_harm = any(k in title_lower or k in desc_lower for k in harmful_keywords)
+    has_structured_impact = bool(finding.get("severity")) and len(desc_lower.strip()) >= 15 and bool(finding.get("root_cause"))
+    has_harm = any(k in title_lower or k in desc_lower for k in harmful_keywords) or has_structured_impact
 
     target_file = finding.get("file", "")
     full_target = os.path.join(repo_dir, target_file)
@@ -333,7 +377,7 @@ def evaluate_7_question_gate(repo_dir: str, finding: Dict[str, Any]) -> Dict[str
     source_exists = os.path.exists(full_target)
     
     conditions = finding.get("conditions", [])
-    precondition_realistic = len(conditions) <= 5
+    precondition_realistic = isinstance(conditions, list) and len(conditions) <= 5
 
     trace = finding.get("trace", [])
     unbroken_trace = isinstance(trace, list) and len(trace) >= 2
@@ -341,13 +385,24 @@ def evaluate_7_question_gate(repo_dir: str, finding: Dict[str, Any]) -> Dict[str
     poc = finding.get("proof_of_concept", "")
     poc_present = bool(poc and isinstance(poc, str) and poc.strip())
 
+    # Q7: Concrete invariant failure & actionable remediation stated (or explicit conditions for leads)
+    root_cause = str(finding.get("root_cause", "")).strip()
+    intended = str(finding.get("intended_behavior", "")).strip()
+    remediation = str(finding.get("remediation", "")).strip()
+    concrete_invariant = bool(
+        (root_cause and root_cause.upper() != "N/A")
+        and (intended and intended.upper() != "N/A")
+        and (remediation and remediation.upper() != "N/A")
+    ) or (isinstance(conditions, list) and len(conditions) > 0 and bool(finding.get("wstg_code")))
+
     gate_checks = {
         "q1_demonstrated_harm": has_harm,
         "q2_non_test_production_surface": not is_test_file,
         "q3_source_file_exists": source_exists,
         "q4_precondition_feasibility": precondition_realistic,
         "q5_unbroken_trace_provided": unbroken_trace,
-        "q6_poc_reproduction_stated": poc_present
+        "q6_poc_reproduction_stated": poc_present,
+        "q7_concrete_invariant_stated": concrete_invariant
     }
 
     all_passed = all(gate_checks.values())
